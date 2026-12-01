@@ -1,0 +1,297 @@
+"""三大核心对照实验（止损敏感性、手续费摩擦、样本内外防过拟合）。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Iterable, Optional
+
+import pandas as pd
+
+from src.strategies import run_strategy_backtest
+
+DEFAULT_CASH = 100_000.0
+DEFAULT_COMMISSION = 0.001
+DEFAULT_FAST = 20
+DEFAULT_SLOW = 60
+DEFAULT_STOP_LOSS = 0.05
+
+
+def _extract_metrics(stats: pd.Series) -> dict[str, float | int]:
+    """从 backtesting 统计结果中提取核心指标。"""
+    sharpe = stats.get("Sharpe Ratio", float("nan"))
+    win_rate = stats.get("Win Rate [%]", float("nan"))
+    return {
+        "Return [%]": float(stats["Return [%]"]),
+        "Buy & Hold Return [%]": float(stats["Buy & Hold Return [%]"]),
+        "Max. Drawdown [%]": float(stats["Max. Drawdown [%]"]),
+        "Sharpe Ratio": float(sharpe) if pd.notna(sharpe) else float("nan"),
+        "# Trades": int(stats["# Trades"]),
+        "Win Rate [%]": float(win_rate) if pd.notna(win_rate) else float("nan"),
+    }
+
+
+def run_baseline(
+    data: pd.DataFrame,
+    cash: float = DEFAULT_CASH,
+    commission: float = DEFAULT_COMMISSION,
+    fast_window: int = DEFAULT_FAST,
+    slow_window: int = DEFAULT_SLOW,
+    stop_loss: Optional[float] = DEFAULT_STOP_LOSS,
+):
+    """运行基准双均线 + 硬止损策略回测，返回 (Backtest, stats)。"""
+    return run_strategy_backtest(
+        data=data,
+        fast_window=fast_window,
+        slow_window=slow_window,
+        stop_loss=stop_loss,
+        cash=cash,
+        commission=commission,
+    )
+
+
+def run_experiment_a_stop_loss(
+    data: pd.DataFrame,
+    cash: float = DEFAULT_CASH,
+    commission: float = DEFAULT_COMMISSION,
+    fast_window: int = DEFAULT_FAST,
+    slow_window: int = DEFAULT_SLOW,
+    stop_losses: Iterable[Optional[float]] = (None, 0.03, 0.05, 0.10),
+) -> pd.DataFrame:
+    """实验 A：止损敏感性对照实验。"""
+    rows: list[dict[str, object]] = []
+    for sl in stop_losses:
+        _, stats = run_strategy_backtest(
+            data=data,
+            fast_window=fast_window,
+            slow_window=slow_window,
+            stop_loss=sl,
+            cash=cash,
+            commission=commission,
+        )
+        metrics = _extract_metrics(stats)
+        label = "关闭 (None)" if sl is None or sl == 0 else f"{sl * 100:.0f}%"
+        rows.append(
+            {
+                "止损阈值": label,
+                "fast/slow": f"{fast_window}/{slow_window}",
+                "Return [%]": metrics["Return [%]"],
+                "Max. Drawdown [%]": metrics["Max. Drawdown [%]"],
+                "Sharpe Ratio": metrics["Sharpe Ratio"],
+                "# Trades": metrics["# Trades"],
+                "Win Rate [%]": metrics["Win Rate [%]"],
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def run_experiment_b_commission(
+    data: pd.DataFrame,
+    cash: float = DEFAULT_CASH,
+    stop_loss: Optional[float] = DEFAULT_STOP_LOSS,
+    window_pairs: Iterable[tuple[str, int, int]] = (
+        ("高频短均线 (5/10)", 5, 10),
+        ("低频长均线 (20/60)", 20, 60),
+    ),
+    commissions: Iterable[float] = (0.0005, 0.001, 0.005),
+) -> pd.DataFrame:
+    """实验 B：交易成本与信号频率摩擦对照实验。"""
+    rows: list[dict[str, object]] = []
+    for comm in commissions:
+        for label, fast_w, slow_w in window_pairs:
+            _, stats = run_strategy_backtest(
+                data=data,
+                fast_window=fast_w,
+                slow_window=slow_w,
+                stop_loss=stop_loss,
+                cash=cash,
+                commission=comm,
+            )
+            metrics = _extract_metrics(stats)
+            rows.append(
+                {
+                    "策略类型": label,
+                    "单边手续费": f"{comm * 100:.2f}%",
+                    "commission": comm,
+                    "Return [%]": metrics["Return [%]"],
+                    "Max. Drawdown [%]": metrics["Max. Drawdown [%]"],
+                    "Sharpe Ratio": metrics["Sharpe Ratio"],
+                    "# Trades": metrics["# Trades"],
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def split_train_test(
+    data: pd.DataFrame,
+    train_ratio: float = 0.6,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """严格按时间顺序切分前 60% 训练集与后 40% 测试集，确保日期绝不重叠。"""
+    if not 0.1 <= train_ratio <= 0.9:
+        raise ValueError("train_ratio 必须在 [0.1, 0.9] 之间。")
+    if len(data) < 20:
+        raise ValueError(f"样本数量不足（{len(data)} 条），无法切分训练集与测试集。")
+
+    ordered = data.sort_index(ascending=True)
+    split_idx = int(len(ordered) * train_ratio)
+    split_idx = max(1, min(split_idx, len(ordered) - 1))
+
+    train_df = ordered.iloc[:split_idx].copy()
+    test_df = ordered.iloc[split_idx:].copy()
+
+    if train_df.empty or test_df.empty:
+        raise ValueError("切分后的训练集或测试集为空。")
+    if not (train_df.index.max() < test_df.index.min()):
+        raise ValueError("训练集与测试集时间边界存在重叠或未严格递增。")
+
+    return train_df, test_df
+
+
+@dataclass
+class ExperimentCResult:
+    """实验 C 样本内外防过拟合实验结果。"""
+
+    train_start: str
+    train_end: str
+    test_start: str
+    test_end: str
+    train_rows: int
+    test_rows: int
+    best_fast: int
+    best_slow: int
+    in_sample_best_return: float
+    oos_best_return: float
+    oos_default_return: float
+    oos_buy_hold_return: float
+    summary_df: pd.DataFrame
+    grid_results_df: pd.DataFrame
+
+
+def run_experiment_c_oos(
+    data: pd.DataFrame,
+    cash: float = DEFAULT_CASH,
+    commission: float = DEFAULT_COMMISSION,
+    stop_loss: Optional[float] = DEFAULT_STOP_LOSS,
+    train_ratio: float = 0.6,
+    fast_grid: Iterable[int] = (5, 10, 15, 20, 30),
+    slow_grid: Iterable[int] = (20, 30, 40, 60, 90, 120),
+) -> ExperimentCResult:
+    """实验 C：前 60% 训练集网格寻优 + 后 40% 测试集闭卷验证。"""
+    train_df, test_df = split_train_test(data, train_ratio=train_ratio)
+
+    candidates = [
+        (f, s)
+        for f in fast_grid
+        for s in slow_grid
+        if f < s and s < len(train_df)
+    ]
+    if not candidates:
+        raise ValueError("当前训练集长度不足以覆盖任何 (fast_window, slow_window) 网格组合。")
+
+    grid_rows: list[dict[str, object]] = []
+    best_pair: Optional[tuple[int, int]] = None
+    best_stats: Optional[pd.Series] = None
+    best_return = float("-inf")
+
+    for fast_w, slow_w in candidates:
+        _, stats = run_strategy_backtest(
+            data=train_df,
+            fast_window=fast_w,
+            slow_window=slow_w,
+            stop_loss=stop_loss,
+            cash=cash,
+            commission=commission,
+        )
+        ret = float(stats["Return [%]"])
+        grid_rows.append(
+            {
+                "fast_window": fast_w,
+                "slow_window": slow_w,
+                "Return [%]": ret,
+                "Max. Drawdown [%]": float(stats["Max. Drawdown [%]"]),
+                "# Trades": int(stats["# Trades"]),
+            }
+        )
+        if ret > best_return:
+            best_return = ret
+            best_pair = (fast_w, slow_w)
+            best_stats = stats
+
+    assert best_pair is not None and best_stats is not None
+    best_fast, best_slow = best_pair
+    grid_results_df = pd.DataFrame(grid_rows).sort_values("Return [%]", ascending=False).reset_index(drop=True)
+
+    # 锁死训练集最优参数，放到后 40% 测试集运行一次
+    _, oos_best_stats = run_strategy_backtest(
+        data=test_df,
+        fast_window=best_fast,
+        slow_window=best_slow,
+        stop_loss=stop_loss,
+        cash=cash,
+        commission=commission,
+    )
+    # 对比测试集上的默认 20/60 参数
+    _, oos_default_stats = run_strategy_backtest(
+        data=test_df,
+        fast_window=DEFAULT_FAST,
+        slow_window=DEFAULT_SLOW,
+        stop_loss=stop_loss,
+        cash=cash,
+        commission=commission,
+    )
+
+    oos_buy_hold = float(oos_default_stats["Buy & Hold Return [%]"])
+    is_best_metrics = _extract_metrics(best_stats)
+    oos_best_metrics = _extract_metrics(oos_best_stats)
+    oos_default_metrics = _extract_metrics(oos_default_stats)
+
+    summary_rows = [
+        {
+            "样本区间": "训练集 (前60% In-Sample)",
+            "参数方案": f"网格最优 ({best_fast}/{best_slow})",
+            "Return [%]": is_best_metrics["Return [%]"],
+            "Max. Drawdown [%]": is_best_metrics["Max. Drawdown [%]"],
+            "Sharpe Ratio": is_best_metrics["Sharpe Ratio"],
+            "# Trades": is_best_metrics["# Trades"],
+        },
+        {
+            "样本区间": "测试集 (后40% Out-of-Sample)",
+            "参数方案": f"锁定训练集最优 ({best_fast}/{best_slow})",
+            "Return [%]": oos_best_metrics["Return [%]"],
+            "Max. Drawdown [%]": oos_best_metrics["Max. Drawdown [%]"],
+            "Sharpe Ratio": oos_best_metrics["Sharpe Ratio"],
+            "# Trades": oos_best_metrics["# Trades"],
+        },
+        {
+            "样本区间": "测试集 (后40% Out-of-Sample)",
+            "参数方案": f"默认参数 ({DEFAULT_FAST}/{DEFAULT_SLOW})",
+            "Return [%]": oos_default_metrics["Return [%]"],
+            "Max. Drawdown [%]": oos_default_metrics["Max. Drawdown [%]"],
+            "Sharpe Ratio": oos_default_metrics["Sharpe Ratio"],
+            "# Trades": oos_default_metrics["# Trades"],
+        },
+        {
+            "样本区间": "测试集 (后40% Out-of-Sample)",
+            "参数方案": "Buy & Hold (买完躺平基准)",
+            "Return [%]": oos_buy_hold,
+            "Max. Drawdown [%]": float("nan"),
+            "Sharpe Ratio": float("nan"),
+            "# Trades": 1,
+        },
+    ]
+
+    return ExperimentCResult(
+        train_start=train_df.index.min().strftime("%Y-%m-%d"),
+        train_end=train_df.index.max().strftime("%Y-%m-%d"),
+        test_start=test_df.index.min().strftime("%Y-%m-%d"),
+        test_end=test_df.index.max().strftime("%Y-%m-%d"),
+        train_rows=len(train_df),
+        test_rows=len(test_df),
+        best_fast=best_fast,
+        best_slow=best_slow,
+        in_sample_best_return=is_best_metrics["Return [%]"],
+        oos_best_return=oos_best_metrics["Return [%]"],
+        oos_default_return=oos_default_metrics["Return [%]"],
+        oos_buy_hold_return=oos_buy_hold,
+        summary_df=pd.DataFrame(summary_rows),
+        grid_results_df=grid_results_df,
+    )

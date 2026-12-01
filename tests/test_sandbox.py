@@ -1,0 +1,231 @@
+"""离线单元测试（使用合成 OHLCV 数据，不依赖外网）。"""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from src.data_loader import (
+    REQUIRED_COLUMNS,
+    generate_demo_ohlcv,
+    load_etf_data,
+    standardize_ohlcv,
+)
+from src.experiments import (
+    run_experiment_a_stop_loss,
+    run_experiment_b_commission,
+    run_experiment_c_oos,
+    split_train_test,
+)
+from src.report import generate_markdown_report, save_baseline_plot
+from src.strategies import run_strategy_backtest
+
+
+def test_standardize_ohlcv_handles_tz_nan_unsorted_and_extra_cols() -> None:
+    """测试带时区、乱序、缺失行及多余列的数据能正确清洗。"""
+    dates = pd.to_datetime(
+        ["2024-01-04", "2024-01-02", "2024-01-03", "2024-01-05"]
+    ).tz_localize("America/New_York")
+    raw = pd.DataFrame(
+        {
+            "Open": [103.0, 100.0, np.nan, 105.0],
+            "High": [104.0, 101.0, 102.0, 106.0],
+            "Low": [102.0, 99.0, 100.0, 104.0],
+            "Close": [103.5, 100.5, 101.5, 105.5],
+            "Volume": [1000, 1200, 1100, 1300],
+            "Dividends": [0.0, 0.0, 0.0, 0.0],
+        },
+        index=dates,
+    )
+
+    cleaned = standardize_ohlcv(raw)
+    assert list(cleaned.columns) == REQUIRED_COLUMNS
+    assert cleaned.index.tz is None
+    assert cleaned.index.is_monotonic_increasing
+    assert len(cleaned) == 3  # 含 NaN 的 2024-01-03 被剔除
+    assert list(cleaned.index.strftime("%Y-%m-%d")) == [
+        "2024-01-02",
+        "2024-01-04",
+        "2024-01-05",
+    ]
+
+
+def test_standardize_ohlcv_handles_chinese_columns_and_multiindex() -> None:
+    """测试中文列映射（akshare 风格）与 MultiIndex 列名拍平。"""
+    cn_raw = pd.DataFrame(
+        {
+            "日期": ["2024-02-02", "2024-02-01"],
+            "开盘": [3.50, 3.40],
+            "最高": [3.55, 3.45],
+            "最低": [3.48, 3.38],
+            "收盘": [3.52, 3.42],
+            "成交量": [500000, 400000],
+            "成交额": [1750000, 1360000],
+        }
+    )
+    cn_cleaned = standardize_ohlcv(cn_raw)
+    assert list(cn_cleaned.columns) == REQUIRED_COLUMNS
+    assert cn_cleaned.index.is_monotonic_increasing
+    assert cn_cleaned.loc[pd.Timestamp("2024-02-01"), "Close"] == pytest.approx(3.42)
+
+    idx = pd.date_range("2024-03-01", periods=2, freq="B")
+    mi_cols = pd.MultiIndex.from_tuples(
+        [
+            ("Open", "SPY"),
+            ("High", "SPY"),
+            ("Low", "SPY"),
+            ("Close", "SPY"),
+            ("Volume", "SPY"),
+        ]
+    )
+    mi_raw = pd.DataFrame(
+        [[500.0, 502.0, 499.0, 501.0, 10000], [501.0, 503.0, 500.0, 502.0, 11000]],
+        index=idx,
+        columns=mi_cols,
+    )
+    mi_cleaned = standardize_ohlcv(mi_raw)
+    assert list(mi_cleaned.columns) == REQUIRED_COLUMNS
+    assert len(mi_cleaned) == 2
+
+
+def test_standardize_ohlcv_rejects_non_positive_prices() -> None:
+    """测试非正价格应触发质量校验异常。"""
+    idx = pd.date_range("2024-01-01", periods=2, freq="B")
+    bad_df = pd.DataFrame(
+        {
+            "Open": [10.0, 0.0],
+            "High": [11.0, 11.0],
+            "Low": [9.0, 9.0],
+            "Close": [10.5, 10.5],
+            "Volume": [100, 100],
+        },
+        index=idx,
+    )
+    with pytest.raises(ValueError, match="非正值"):
+        standardize_ohlcv(bad_df)
+
+
+def test_load_etf_data_cache_and_refresh(tmp_path, monkeypatch) -> None:
+    """测试本地 CSV 缓存命中与 --refresh 强制重新拉取。"""
+    sample = generate_demo_ohlcv(periods=30)
+    calls = {"count": 0}
+
+    def fake_fetch(symbol: str, period: str = "5y", start=None, end=None):
+        calls["count"] += 1
+        return sample
+
+    monkeypatch.setattr("src.data_loader._fetch_from_yfinance", fake_fetch)
+
+    df1, path1, hit1 = load_etf_data(symbol="SPY", source="yfinance", data_dir=tmp_path)
+    assert hit1 is False
+    assert calls["count"] == 1
+    assert path1 is not None and path1.exists()
+    assert len(df1) == 30
+
+    df2, _, hit2 = load_etf_data(symbol="SPY", source="yfinance", data_dir=tmp_path)
+    assert hit2 is True
+    assert calls["count"] == 1  # 未重复拉取
+    assert len(df2) == 30
+
+    df3, _, hit3 = load_etf_data(
+        symbol="SPY", source="yfinance", refresh=True, data_dir=tmp_path
+    )
+    assert hit3 is False
+    assert calls["count"] == 2
+    assert len(df3) == 30
+
+
+def test_strategy_golden_cross_and_hard_stop_loss() -> None:
+    """构造先跌后涨再急跌的行情，验证金叉买入与硬止损触发早于死叉平仓。"""
+    # 16 天缓慢阴跌 -> 6 天上涨（触发 3/15 金叉）-> 突然急跌 7%+ 后横盘再深跌
+    # 横盘阶段 3 日均线仍高于 15 日均线（未死叉），因此仅止损组会提前平仓
+    closes = (
+        [100.0 - i * 0.5 for i in range(16)]  # 100.0 -> 92.5
+        + [94.0, 97.0, 101.0, 105.0, 108.0, 110.0]
+        + [97.0, 97.0, 97.0, 92.0, 88.0, 84.0, 80.0, 76.0]
+    )
+    dates = pd.bdate_range("2024-01-01", periods=len(closes))
+    prices = np.array(closes, dtype=float)
+    df = pd.DataFrame(
+        {
+            "Open": prices,
+            "High": prices * 1.005,
+            "Low": prices * 0.995,
+            "Close": prices,
+            "Volume": np.full(len(closes), 1_000_000.0),
+        },
+        index=dates,
+    )
+
+    _, stats_sl = run_strategy_backtest(
+        df, fast_window=3, slow_window=15, stop_loss=0.05, commission=0.0
+    )
+    _, stats_no_sl = run_strategy_backtest(
+        df, fast_window=3, slow_window=15, stop_loss=None, commission=0.0
+    )
+
+    trades_sl = stats_sl["_trades"]
+    trades_no_sl = stats_no_sl["_trades"]
+
+    assert len(trades_sl) >= 1, "应至少触发一次金叉买入并完成交易"
+    assert len(trades_no_sl) >= 1
+
+    # 开启 5% 止损应在急跌段早于死叉平仓，从而保留更多净值
+    first_exit_sl = trades_sl.iloc[0]["ExitBar"]
+    first_exit_no_sl = trades_no_sl.iloc[0]["ExitBar"]
+    assert first_exit_sl < first_exit_no_sl
+    assert float(stats_sl["Return [%]"]) > float(stats_no_sl["Return [%]"])
+
+
+def test_experiment_c_train_test_boundary_strictly_disjoint() -> None:
+    """验证实验 C 训练集与测试集时间边界严格不重叠。"""
+    df = generate_demo_ohlcv(periods=350, seed=123)
+    train_df, test_df = split_train_test(df, train_ratio=0.6)
+
+    assert len(train_df) == 210
+    assert len(test_df) == 140
+    assert train_df.index.max() < test_df.index.min()
+
+    exp_c = run_experiment_c_oos(
+        df,
+        fast_grid=(5, 10, 20),
+        slow_grid=(20, 40, 60),
+    )
+    assert pd.Timestamp(exp_c.train_end) < pd.Timestamp(exp_c.test_start)
+    assert exp_c.best_fast < exp_c.best_slow
+    assert len(exp_c.summary_df) == 4
+    assert "Buy & Hold (买完躺平基准)" in set(exp_c.summary_df["参数方案"])
+
+
+def test_experiments_a_b_and_report_generation(tmp_path) -> None:
+    """验证实验 A/B 及 Markdown/HTML 报告生成全流程（不打开浏览器）。"""
+    df = generate_demo_ohlcv(periods=300, seed=42)
+    bt_base, base_stats = run_strategy_backtest(df, fast_window=20, slow_window=60, stop_loss=0.05)
+    exp_a = run_experiment_a_stop_loss(df)
+    exp_b = run_experiment_b_commission(df)
+    exp_c = run_experiment_c_oos(df, fast_grid=(5, 10, 20), slow_grid=(20, 40, 60))
+
+    assert len(exp_a) == 4
+    assert len(exp_b) == 6
+
+    html_path = save_baseline_plot(bt_base, tmp_path / "SPY_baseline.html")
+    md_path = generate_markdown_report(
+        symbol="SPY",
+        source="yfinance",
+        data=df,
+        cash=100_000.0,
+        commission=0.001,
+        baseline_stats=base_stats,
+        exp_a_df=exp_a,
+        exp_b_df=exp_b,
+        exp_c=exp_c,
+        output_md_path=tmp_path / "SPY_report.md",
+        html_path=html_path,
+        is_demo=True,
+    )
+
+    assert html_path.exists() and html_path.stat().st_size > 0
+    assert md_path.exists()
+    content = md_path.read_text(encoding="utf-8")
+    assert "实验 A" in content and "实验 B" in content and "实验 C" in content
