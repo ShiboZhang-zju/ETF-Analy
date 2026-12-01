@@ -20,6 +20,7 @@ from src.experiments import (
 )
 from src.report import generate_markdown_report, save_baseline_plot
 from src.strategies import run_strategy_backtest
+from src.web_api import app
 
 
 def test_standardize_ohlcv_handles_tz_nan_unsorted_and_extra_cols() -> None:
@@ -229,3 +230,46 @@ def test_experiments_a_b_and_report_generation(tmp_path) -> None:
     assert md_path.exists()
     content = md_path.read_text(encoding="utf-8")
     assert "实验 A" in content and "实验 B" in content and "实验 C" in content
+
+
+def test_web_api_index_and_analyze_endpoint(tmp_path, monkeypatch) -> None:
+    """验证 FastAPI 单页前端托管与 /api/analyze 离线分析接口。"""
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr("src.web_api.OUTPUT_DIR", tmp_path)
+    client = TestClient(app)
+
+    home = client.get("/")
+    assert home.status_code == 200
+    assert "ETF-Analy" in home.text
+
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    assert health.json() == {"status": "ok"}
+
+    invalid = client.post(
+        "/api/analyze",
+        json={"symbol": "SPY", "demo": True, "fast_window": 60, "slow_window": 20},
+    )
+    assert invalid.status_code == 422
+
+    res = client.post(
+        "/api/analyze",
+        json={
+            "symbol": "SPY",
+            "demo": True,
+            "fast_window": 20,
+            "slow_window": 60,
+            "stop_loss": 0.05,
+            "run_experiments": True,
+        },
+    )
+    assert res.status_code == 200
+    payload = res.json()
+    assert payload["meta"]["symbol"] == "SPY"
+    assert len(payload["baseline"]["series"]["dates"]) == 1250
+    assert len(payload["experiment_a"]["rows"]) == 4
+    assert len(payload["experiment_b"]["rows"]) == 6
+    assert len(payload["experiment_c"]["summary_rows"]) == 4
+    assert (tmp_path / "SPY_baseline.html").exists()
+    assert (tmp_path / "SPY_report.md").exists()

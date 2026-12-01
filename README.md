@@ -21,7 +21,12 @@ ETF-Analy/
 │   ├── data_loader.py     # 行情拉取（yfinance / akshare）、标准化清洗、质量校验与 CSV 缓存
 │   ├── strategies.py      # 双均线交叉 + 硬止损策略（严格杜绝未来函数）
 │   ├── experiments.py     # 实验 A / B / C 自动化对照引擎
-│   └── report.py          # Markdown 总结报告与交互式 HTML 图表导出
+│   ├── report.py          # Markdown 总结报告与交互式 HTML 图表导出
+│   └── web_api.py         # FastAPI 后端接口与静态页面托管
+├── web/
+│   ├── index.html         # 单页交互式回测看板前端
+│   ├── styles.css
+│   └── app.js
 └── tests/
     └── test_sandbox.py    # 离线单元测试（合成 OHLCV 数据，不依赖外网）
 ```
@@ -73,7 +78,15 @@ python main.py --symbol SPY --demo
 - 交互式回测图表（可用浏览器直接打开）：`outputs/{symbol}_baseline.html`
 - 本地行情缓存：`data/{source}_{symbol}.csv`
 
-### 3. 运行离线单元测试
+### 3. 启动交互式 Web 前端页面（FastAPI + 单页前端）
+
+```bash
+uvicorn src.web_api:app --host 127.0.0.1 --port 8000
+```
+
+启动后在浏览器访问 `http://127.0.0.1:8000`，即可通过滑块实时调节均线周期、硬止损阈值、手续费与数据源，在线查看双均线买卖点图、净值对比曲线、三组对照实验图表与交易明细。
+
+### 4. 运行离线单元测试
 
 ```bash
 pytest -v

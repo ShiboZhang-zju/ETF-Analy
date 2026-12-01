@@ -1,0 +1,489 @@
+const $ = (id) => document.getElementById(id);
+
+const state = {
+  lastPayload: null,
+};
+
+function escapeHtml(text) {
+  return String(text)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function formatNoteHtml(markdownLine) {
+  const stripped = markdownLine.replace(/^- /, "");
+  return escapeHtml(stripped)
+    .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+    .replace(/`(.+?)`/g, "<code>$1</code>");
+}
+
+function formatNum(val, suffix = "", digits = 2) {
+  if (val === null || val === undefined || Number.isNaN(Number(val))) {
+    return "-";
+  }
+  return `${Number(val).toFixed(digits)}${suffix}`;
+}
+
+function setMetricCard(elId, val, suffix = "%", colorize = true) {
+  const el = $(elId);
+  el.classList.remove("val-pos", "val-neg");
+  if (val === null || val === undefined || Number.isNaN(Number(val))) {
+    el.textContent = "-";
+    return;
+  }
+  const num = Number(val);
+  el.textContent = `${num.toFixed(2)}${suffix}`;
+  if (colorize) {
+    if (num > 0) el.classList.add("val-pos");
+    else if (num < 0) el.classList.add("val-neg");
+  }
+}
+
+function showError(msg) {
+  const box = $("form-error");
+  if (!msg) {
+    box.classList.add("hidden");
+    box.textContent = "";
+  } else {
+    box.textContent = msg;
+    box.classList.remove("hidden");
+  }
+}
+
+function syncSliderLabels() {
+  $("fast-val").textContent = `${$("fast_window").value} 日`;
+  $("slow-val").textContent = `${$("slow_window").value} 日`;
+  const sl = Number($("stop_loss_pct").value);
+  $("sl-val").textContent = sl === 0 ? "关闭 (0%)" : `${sl}%`;
+}
+
+function buildRequest(runExperiments) {
+  const slPct = Number($("stop_loss_pct").value);
+  return {
+    symbol: $("symbol").value.trim() || "SPY",
+    source: $("source").value,
+    period: $("period").value,
+    start: $("start").value || null,
+    end: $("end").value || null,
+    refresh: $("refresh").checked,
+    demo: $("demo").checked,
+    cash: Number($("cash").value) || 100000,
+    commission: Number($("commission").value),
+    fast_window: Number($("fast_window").value),
+    slow_window: Number($("slow_window").value),
+    stop_loss: slPct === 0 ? null : slPct / 100.0,
+    run_experiments: runExperiments,
+  };
+}
+
+function renderNotes(listId, notes) {
+  const ul = $(listId);
+  if (!notes || !notes.length) {
+    ul.innerHTML = `<li class="muted">暂无解读数据</li>`;
+    return;
+  }
+  ul.innerHTML = notes.map((n) => `<li>${formatNoteHtml(n)}</li>`).join("");
+}
+
+function renderTable(containerId, rows) {
+  const container = $(containerId);
+  if (!rows || !rows.length) {
+    container.innerHTML = `<p class="muted">暂无数据</p>`;
+    return;
+  }
+  const cols = Object.keys(rows[0]);
+  const thead = `<thead><tr>${cols.map((c) => `<th>${escapeHtml(c)}</th>`).join("")}</tr></thead>`;
+  const tbody = `<tbody>${rows
+    .map(
+      (r) =>
+        `<tr>${cols
+          .map((c) => {
+            const v = r[c];
+            const txt =
+              v === null || v === undefined
+                ? "-"
+                : typeof v === "number" && !Number.isInteger(v)
+                ? v.toFixed(2)
+                : String(v);
+            let cls = "";
+            if (c.includes("Return") && typeof v === "number") {
+              cls = v > 0 ? "val-pos" : v < 0 ? "val-neg" : "";
+            }
+            return `<td class="${cls}">${escapeHtml(txt)}</td>`;
+          })
+          .join("")}</tr>`
+    )
+    .join("")}</tbody>`;
+  container.innerHTML = `<table>${thead}${tbody}</table>`;
+}
+
+function buildPolylinePath(values, xAt, yAt) {
+  let d = "";
+  let started = false;
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    if (v === null || v === undefined || Number.isNaN(v)) {
+      started = false;
+      continue;
+    }
+    const x = xAt(i).toFixed(2);
+    const y = yAt(v).toFixed(2);
+    d += `${started ? "L" : "M"}${x} ${y} `;
+    started = true;
+  }
+  return d.trim();
+}
+
+function renderLineChart(containerId, config) {
+  const container = $(containerId);
+  const { dates, lines, markers = [], formatTooltip } = config;
+  if (!dates || dates.length < 2) {
+    container.innerHTML = `<p class="muted">数据点不足，无法绘图</p>`;
+    return;
+  }
+
+  const width = 920;
+  const height = 290;
+  const pad = { top: 18, right: 20, bottom: 28, left: 64 };
+  const plotW = width - pad.left - pad.right;
+  const plotH = height - pad.top - pad.bottom;
+
+  let minV = Infinity;
+  let maxV = -Infinity;
+  for (const line of lines) {
+    for (const v of line.values) {
+      if (v !== null && v !== undefined && !Number.isNaN(v)) {
+        if (v < minV) minV = v;
+        if (v > maxV) maxV = v;
+      }
+    }
+  }
+  if (!Number.isFinite(minV) || !Number.isFinite(maxV)) return;
+  if (minV === maxV) {
+    minV -= 1;
+    maxV += 1;
+  }
+  const margin = (maxV - minV) * 0.06;
+  minV -= margin;
+  maxV += margin;
+
+  const xAt = (i) => pad.left + (i / (dates.length - 1)) * plotW;
+  const yAt = (v) => pad.top + ((maxV - v) / (maxV - minV)) * plotH;
+
+  const gridTicks = 4;
+  let gridSvg = "";
+  for (let t = 0; t <= gridTicks; t++) {
+    const ratio = t / gridTicks;
+    const val = maxV - ratio * (maxV - minV);
+    const y = (pad.top + ratio * plotH).toFixed(1);
+    gridSvg += `<line x1="${pad.left}" y1="${y}" x2="${width - pad.right}" y2="${y}" stroke="#334155" stroke-dasharray="3 3" />`;
+    gridSvg += `<text x="${pad.left - 8}" y="${Number(y) + 4}" text-anchor="end" fill="#94a3b8" font-size="11">${val.toFixed(val > 1000 ? 0 : 2)}</text>`;
+  }
+
+  const xTicks = [0, Math.floor(dates.length * 0.25), Math.floor(dates.length * 0.5), Math.floor(dates.length * 0.75), dates.length - 1];
+  let xAxisSvg = "";
+  for (const idx of xTicks) {
+    const x = xAt(idx).toFixed(1);
+    xAxisSvg += `<text x="${x}" y="${height - 6}" text-anchor="middle" fill="#94a3b8" font-size="11">${dates[idx]}</text>`;
+  }
+
+  const pathsSvg = lines
+    .map((line) => {
+      const d = buildPolylinePath(line.values, xAt, yAt);
+      return `<path d="${d}" fill="none" stroke="${line.color}" stroke-width="${line.width || 1.8}" />`;
+    })
+    .join("");
+
+  const dateToIndex = new Map(dates.map((dt, idx) => [dt, idx]));
+  const markersSvg = markers
+    .map((m) => {
+      const idx = dateToIndex.get(m.date);
+      if (idx === undefined) return "";
+      const x = xAt(idx);
+      const y = yAt(m.price);
+      if (m.type === "buy") {
+        return `<polygon points="${x},${y - 6} ${x - 5},${y + 4} ${x + 5},${y + 4}" fill="#10b981" />`;
+      }
+      return `<polygon points="${x},${y + 6} ${x - 5},${y - 4} ${x + 5},${y - 4}" fill="#ef4444" />`;
+    })
+    .join("");
+
+  container.innerHTML = `
+    <svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none">
+      ${gridSvg}
+      ${xAxisSvg}
+      ${pathsSvg}
+      ${markersSvg}
+      <line class="crosshair" x1="0" y1="${pad.top}" x2="0" y2="${height - pad.bottom}" stroke="#64748b" stroke-width="1" stroke-dasharray="3 3" opacity="0" />
+      <rect class="hover-zone" x="${pad.left}" y="${pad.top}" width="${plotW}" height="${plotH}" fill="transparent" />
+    </svg>
+  `;
+
+  const svg = container.querySelector("svg");
+  const crosshair = svg.querySelector(".crosshair");
+  const hoverZone = svg.querySelector(".hover-zone");
+  const tooltip = $("chart-tooltip");
+
+  hoverZone.addEventListener("mousemove", (evt) => {
+    const rect = svg.getBoundingClientRect();
+    const relX = ((evt.clientX - rect.left) / rect.width) * width;
+    const clamped = Math.max(pad.left, Math.min(width - pad.right, relX));
+    const idx = Math.round(((clamped - pad.left) / plotW) * (dates.length - 1));
+    const xPos = xAt(idx);
+    crosshair.setAttribute("x1", xPos.toFixed(1));
+    crosshair.setAttribute("x2", xPos.toFixed(1));
+    crosshair.setAttribute("opacity", "1");
+
+    tooltip.innerHTML = formatTooltip(idx);
+    tooltip.classList.remove("hidden");
+    const left = Math.min(window.innerWidth - 230, evt.clientX + 14);
+    const top = Math.max(10, evt.clientY - 24);
+    tooltip.style.left = `${left}px`;
+    tooltip.style.top = `${top}px`;
+  });
+
+  hoverZone.addEventListener("mouseleave", () => {
+    crosshair.setAttribute("opacity", "0");
+    tooltip.classList.add("hidden");
+  });
+}
+
+function renderComparisonBars(containerId, items) {
+  const container = $(containerId);
+  if (!items || !items.length) {
+    container.innerHTML = "";
+    return;
+  }
+  const width = 900;
+  const height = 220;
+  const pad = { top: 20, right: 20, bottom: 48, left: 56 };
+  const plotW = width - pad.left - pad.right;
+  const plotH = height - pad.top - pad.bottom;
+
+  const vals = items.map((d) => Number(d.value) || 0);
+  const minV = Math.min(0, ...vals);
+  const maxV = Math.max(0, ...vals);
+  const span = maxV - minV || 1;
+  const yZero = pad.top + (maxV / span) * plotH;
+  const slotW = plotW / items.length;
+  const barW = Math.min(54, slotW * 0.56);
+
+  const barsSvg = items
+    .map((item, idx) => {
+      const v = Number(item.value) || 0;
+      const barH = (Math.abs(v) / span) * plotH;
+      const x = pad.left + idx * slotW + (slotW - barW) / 2;
+      const y = v >= 0 ? yZero - barH : yZero;
+      const color = item.color || (v >= 0 ? "#10b981" : "#ef4444");
+      const labelY = v >= 0 ? y - 5 : y + barH + 13;
+      return `
+        <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(2, barH).toFixed(1)}" rx="4" fill="${color}" />
+        <text x="${(x + barW / 2).toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" fill="#e2e8f0" font-size="11">${v.toFixed(2)}%</text>
+        <text x="${(x + barW / 2).toFixed(1)}" y="${height - 14}" text-anchor="middle" fill="#94a3b8" font-size="11">${escapeHtml(item.label)}</text>
+      `;
+    })
+    .join("");
+
+  container.innerHTML = `
+    <svg viewBox="0 0 ${width} ${height}" style="width:100%;height:auto;display:block;">
+      <line x1="${pad.left}" y1="${yZero.toFixed(1)}" x2="${width - pad.right}" y2="${yZero.toFixed(1)}" stroke="#64748b" />
+      ${barsSvg}
+    </svg>
+  `;
+}
+
+function renderAll(payload) {
+  state.lastPayload = payload;
+  const { meta, baseline, experiment_a, experiment_b, experiment_c, artifacts } = payload;
+
+  const pill = $("status-pill");
+  const modeLabel = meta.is_demo ? "离线合成演示 (--demo)" : `${meta.source}${meta.from_cache ? " · 缓存命中" : " · 实时拉取"}`;
+  pill.textContent = `${meta.symbol} · ${modeLabel} · ${meta.start_date} ~ ${meta.end_date} (${meta.rows} 日)`;
+  pill.className = "pill pill-ok";
+
+  const m = baseline.metrics;
+  setMetricCard("kpi-return", m.return_pct, "%", true);
+  setMetricCard("kpi-bh", m.buy_hold_return_pct, "%", true);
+  setMetricCard("kpi-dd", m.max_drawdown_pct, "%", true);
+  setMetricCard("kpi-sharpe", m.sharpe_ratio, "", false);
+  $("kpi-trades").textContent = String(m.trades);
+  setMetricCard("kpi-winrate", m.win_rate_pct, "%", false);
+
+  const s = baseline.series;
+  const markers = [];
+  for (const tr of baseline.trades) {
+    markers.push({ date: tr.entry_time, price: tr.entry_price, type: "buy" });
+    markers.push({ date: tr.exit_time, price: tr.exit_price, type: "sell" });
+  }
+
+  renderLineChart("price-chart-box", {
+    dates: s.dates,
+    lines: [
+      { values: s.close, color: "#e2e8f0", width: 1.7 },
+      { values: s.fast_sma, color: "#f59e0b", width: 1.4 },
+      { values: s.slow_sma, color: "#a78bfa", width: 1.4 },
+    ],
+    markers,
+    formatTooltip: (i) => `
+      <div><strong>${s.dates[i]}</strong></div>
+      <div>收盘价: ${formatNum(s.close[i], "", 2)}</div>
+      <div>SMA(${meta.fast_window}): ${formatNum(s.fast_sma[i], "", 2)}</div>
+      <div>SMA(${meta.slow_window}): ${formatNum(s.slow_sma[i], "", 2)}</div>
+    `,
+  });
+
+  renderLineChart("equity-chart-box", {
+    dates: s.dates,
+    lines: [
+      { values: s.equity, color: "#38bdf8", width: 2.0 },
+      { values: s.buy_hold_equity, color: "#f59e0b", width: 1.6 },
+    ],
+    formatTooltip: (i) => `
+      <div><strong>${s.dates[i]}</strong></div>
+      <div>策略净值: ${formatNum(s.equity[i], "", 0)}</div>
+      <div>买入持有: ${formatNum(s.buy_hold_equity[i], "", 0)}</div>
+    `,
+  });
+
+  renderNotes("baseline-notes", baseline.interpretations);
+
+  $("trades-count-badge").textContent = `${baseline.trades.length} 笔`;
+  renderTable(
+    "trades-table",
+    baseline.trades.map((t, idx) => ({
+      "序号": idx + 1,
+      "买入日期": t.entry_time,
+      "卖出日期": t.exit_time,
+      "买入价": t.entry_price,
+      "卖出价": t.exit_price,
+      "股数": t.size,
+      "盈亏金额": t.pnl,
+      "收益率 [%]": t.return_pct,
+    }))
+  );
+
+  if (experiment_a) {
+    renderComparisonBars(
+      "exp-a-bars",
+      experiment_a.rows.map((r) => ({
+        label: `止损 ${r["止损阈值"]}`,
+        value: r["Return [%]"],
+      }))
+    );
+    renderTable("exp-a-table", experiment_a.rows);
+    renderNotes("exp-a-notes", experiment_a.interpretations);
+  }
+
+  if (experiment_b) {
+    renderComparisonBars(
+      "exp-b-bars",
+      experiment_b.rows.map((r) => ({
+        label: `${r["策略类型"].includes("5/10") ? "5/10" : "20/60"} (${r["单边手续费"]})`,
+        value: r["Return [%]"],
+        color: r["策略类型"].includes("5/10") ? "#f59e0b" : "#38bdf8",
+      }))
+    );
+    renderTable("exp-b-table", experiment_b.rows);
+    renderNotes("exp-b-notes", experiment_b.interpretations);
+  }
+
+  if (experiment_c) {
+    $("exp-c-best-badge").textContent = `训练集最优: ${experiment_c.best_fast}/${experiment_c.best_slow}`;
+    $("exp-c-split").innerHTML = `
+      <div class="split-block split-train">
+        <strong>训练集 (前 60% In-Sample)</strong>
+        <div>${experiment_c.train_start} ~ ${experiment_c.train_end}（${experiment_c.train_rows} 日）</div>
+      </div>
+      <div class="split-block split-test">
+        <strong>测试集 (后 40% Out-of-Sample)</strong>
+        <div>${experiment_c.test_start} ~ ${experiment_c.test_end}（${experiment_c.test_rows} 日）</div>
+      </div>
+    `;
+    renderTable("exp-c-table", experiment_c.summary_rows);
+    renderNotes("exp-c-notes", experiment_c.interpretations);
+    renderTable("exp-c-grid-table", experiment_c.grid_top_rows);
+  }
+
+  if (artifacts) {
+    const dl = $("download-report-btn");
+    dl.href = `${artifacts.report_url}?t=${Date.now()}`;
+    dl.download = `${meta.symbol}_report.md`;
+    dl.classList.remove("hidden");
+
+    const openLink = $("open-bokeh-link");
+    openLink.href = `${artifacts.bokeh_html_url}?t=${Date.now()}`;
+    openLink.classList.remove("hidden");
+
+    $("bokeh-container").innerHTML = `<iframe src="${artifacts.bokeh_html_url}?t=${Date.now()}" title="Backtesting.py 交互式图表"></iframe>`;
+    $("markdown-preview").textContent = artifacts.markdown_report;
+  }
+}
+
+async function runAnalysis(runExperiments) {
+  showError("");
+  const reqBody = buildRequest(runExperiments);
+  if (reqBody.fast_window >= reqBody.slow_window) {
+    showError(`短期均线 (${reqBody.fast_window}) 必须严格小于长期均线 (${reqBody.slow_window})。`);
+    return;
+  }
+
+  $("loading-bar").classList.remove("hidden");
+  $("run-full-btn").disabled = true;
+  $("run-fast-btn").disabled = true;
+
+  try {
+    const res = await fetch("/api/analyze", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(reqBody),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.detail || `请求失败 (${res.status})`);
+    }
+    renderAll(data);
+  } catch (err) {
+    showError(err.message);
+    $("status-pill").textContent = "执行失败 · 请检查参数或切换离线演示模式";
+    $("status-pill").className = "pill pill-warn";
+  } finally {
+    $("loading-bar").classList.add("hidden");
+    $("run-full-btn").disabled = false;
+    $("run-fast-btn").disabled = false;
+  }
+}
+
+function initUI() {
+  ["fast_window", "slow_window", "stop_loss_pct"].forEach((id) => {
+    $(id).addEventListener("input", syncSliderLabels);
+  });
+  syncSliderLabels();
+
+  document.querySelectorAll(".chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      document.querySelectorAll(".chip").forEach((c) => c.classList.remove("active"));
+      chip.classList.add("active");
+      $("symbol").value = chip.dataset.symbol;
+      $("source").value = chip.dataset.source;
+    });
+  });
+
+  document.querySelectorAll(".tab").forEach((tab) => {
+    tab.addEventListener("click", () => {
+      document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
+      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+      tab.classList.add("active");
+      $(`tab-${tab.dataset.tab}`).classList.add("active");
+    });
+  });
+
+  $("run-full-btn").addEventListener("click", () => runAnalysis(true));
+  $("run-fast-btn").addEventListener("click", () => runAnalysis(false));
+
+  // 页面加载时自动用默认配置跑一次完整演示回测
+  runAnalysis(true);
+}
+
+document.addEventListener("DOMContentLoaded", initUI);

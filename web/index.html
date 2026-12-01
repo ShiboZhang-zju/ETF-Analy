@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ETF-Analy · 单只宽基 ETF 分析与回测交互沙盒</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-badge">ETF</div>
+      <div>
+        <h1>ETF-Analy 量化回测交互沙盒</h1>
+        <p class="subtitle">双均线交叉 + 硬止损 · 止损敏感性 / 手续费摩擦 / 样本内外防过拟合实验</p>
+      </div>
+    </div>
+    <div class="topbar-meta">
+      <span id="status-pill" class="pill pill-neutral">就绪 · 次日开盘成交（无未来函数）</span>
+      <a id="download-report-btn" class="btn btn-ghost hidden" href="#" download>下载 Markdown 报告</a>
+    </div>
+  </header>
+
+  <main class="layout">
+    <aside class="sidebar">
+      <section class="panel">
+        <h2 class="panel-title">1. 标的与数据源</h2>
+        <div class="quick-chips" aria-label="常用标的快捷选择">
+          <button type="button" class="chip active" data-symbol="SPY" data-source="yfinance">SPY (美股)</button>
+          <button type="button" class="chip" data-symbol="QQQ" data-source="yfinance">QQQ (美股)</button>
+          <button type="button" class="chip" data-symbol="510300" data-source="akshare">510300 (沪深300)</button>
+          <button type="button" class="chip" data-symbol="510500" data-source="akshare">510500 (中证500)</button>
+        </div>
+
+        <div class="form-row two-col">
+          <label class="field">
+            <span>ETF 代码</span>
+            <input id="symbol" type="text" value="SPY" placeholder="如 SPY / 510300" />
+          </label>
+          <label class="field">
+            <span>数据源</span>
+            <select id="source">
+              <option value="yfinance" selected>yfinance (美股)</option>
+              <option value="akshare">akshare (A股后复权)</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="form-row two-col">
+          <label class="field">
+            <span>历史周期</span>
+            <select id="period">
+              <option value="1y">1 年</option>
+              <option value="3y">3 年</option>
+              <option value="5y" selected>5 年</option>
+              <option value="10y">10 年</option>
+              <option value="max">全部历史</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>初始资金</span>
+            <input id="cash" type="number" min="1000" step="10000" value="100000" />
+          </label>
+        </div>
+
+        <div class="form-row two-col">
+          <label class="field">
+            <span>开始日期 (可选)</span>
+            <input id="start" type="date" />
+          </label>
+          <label class="field">
+            <span>结束日期 (可选)</span>
+            <input id="end" type="date" />
+          </label>
+        </div>
+
+        <label class="toggle-row">
+          <input id="demo" type="checkbox" checked />
+          <span>离线演示模式 (<code>--demo</code> 合成行情，免外网)</span>
+        </label>
+        <label class="toggle-row">
+          <input id="refresh" type="checkbox" />
+          <span>忽略本地缓存并强制重新拉取</span>
+        </label>
+      </section>
+
+      <section class="panel">
+        <h2 class="panel-title">2. 策略与风控参数</h2>
+
+        <label class="slider-field">
+          <div class="slider-head">
+            <span>短期均线 (fast_window)</span>
+            <strong id="fast-val">20 日</strong>
+          </div>
+          <input id="fast_window" type="range" min="3" max="60" step="1" value="20" />
+        </label>
+
+        <label class="slider-field">
+          <div class="slider-head">
+            <span>长期均线 (slow_window)</span>
+            <strong id="slow-val">60 日</strong>
+          </div>
+          <input id="slow_window" type="range" min="10" max="180" step="1" value="60" />
+        </label>
+
+        <label class="slider-field">
+          <div class="slider-head">
+            <span>硬止损阈值 (stop_loss)</span>
+            <strong id="sl-val">5%</strong>
+          </div>
+          <input id="stop_loss_pct" type="range" min="0" max="20" step="1" value="5" />
+        </label>
+
+        <label class="field">
+          <span>单边手续费 (commission)</span>
+          <select id="commission">
+            <option value="0.0005">0.05% (低费率)</option>
+            <option value="0.001" selected>0.10% (默认基准)</option>
+            <option value="0.003">0.30% (中等摩擦)</option>
+            <option value="0.005">0.50% (高摩擦)</option>
+          </select>
+        </label>
+
+        <div id="form-error" class="alert alert-error hidden"></div>
+
+        <div class="actions">
+          <button id="run-full-btn" type="button" class="btn btn-primary">
+            运行完整分析与 3 组实验
+          </button>
+          <button id="run-fast-btn" type="button" class="btn btn-secondary">
+            仅快速刷新基准策略
+          </button>
+        </div>
+      </section>
+    </aside>
+
+    <section class="workspace">
+      <div id="loading-bar" class="loading-bar hidden">
+        <div class="spinner"></div>
+        <span>正在运行回测与对照实验，请稍候...</span>
+      </div>
+
+      <section class="kpi-grid" id="kpi-grid">
+        <article class="kpi-card">
+          <span class="kpi-label">策略总收益 <em title="回测期内账户净值总涨跌幅">?</em></span>
+          <strong class="kpi-value" id="kpi-return">-</strong>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">买入持有基准 <em title="首日全仓买入并躺平到最后一天的收益">?</em></span>
+          <strong class="kpi-value" id="kpi-bh">-</strong>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">最大回撤 <em title="历史最高点到最低谷的最大跌幅">?</em></span>
+          <strong class="kpi-value" id="kpi-dd">-</strong>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">夏普比率 <em title="每单位波动风险对应的超额收益">?</em></span>
+          <strong class="kpi-value" id="kpi-sharpe">-</strong>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">交易次数 <em title="回测期完成开平仓闭环的总次数">?</em></span>
+          <strong class="kpi-value" id="kpi-trades">-</strong>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">胜率 <em title="盈利交易占总交易次数的比例">?</em></span>
+          <strong class="kpi-value" id="kpi-winrate">-</strong>
+        </article>
+      </section>
+
+      <nav class="tabs" role="tablist">
+        <button class="tab active" data-tab="overview">趋势与净值走势</button>
+        <button class="tab" data-tab="exp-a">实验 A：止损敏感性</button>
+        <button class="tab" data-tab="exp-b">实验 B：手续费摩擦</button>
+        <button class="tab" data-tab="exp-c">实验 C：样本内外闭卷考</button>
+        <button class="tab" data-tab="details">交易明细与原生图表</button>
+      </nav>
+
+      <div id="tab-overview" class="tab-panel active">
+        <div class="card">
+          <div class="card-head">
+            <h3>价格走势、双均线与买卖点</h3>
+            <div class="legend">
+              <span><i class="dot dot-price"></i>收盘价</span>
+              <span><i class="dot dot-fast"></i>短期均线</span>
+              <span><i class="dot dot-slow"></i>长期均线</span>
+              <span><i class="dot dot-buy"></i>买入</span>
+              <span><i class="dot dot-sell"></i>卖出</span>
+            </div>
+          </div>
+          <div class="chart-box" id="price-chart-box"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>账户净值曲线：策略 vs 买入持有（Buy &amp; Hold）</h3>
+            <div class="legend">
+              <span><i class="dot dot-equity"></i>双均线 + 止损策略</span>
+              <span><i class="dot dot-bh"></i>买入躺平基准</span>
+            </div>
+          </div>
+          <div class="chart-box" id="equity-chart-box"></div>
+        </div>
+
+        <div class="card">
+          <h3>基准策略自动解读</h3>
+          <ul id="baseline-notes" class="notes-list"></ul>
+        </div>
+      </div>
+
+      <div id="tab-exp-a" class="tab-panel">
+        <div class="card">
+          <div class="card-head">
+            <h3>实验 A：止损阈值对收益与回撤的影响</h3>
+            <span class="badge-note">对比 关闭 / 3% / 5% / 10%</span>
+          </div>
+          <div id="exp-a-bars" class="bar-chart-box"></div>
+          <div id="exp-a-table" class="table-wrap"></div>
+          <h4>自动解读</h4>
+          <ul id="exp-a-notes" class="notes-list"></ul>
+        </div>
+      </div>
+
+      <div id="tab-exp-b" class="tab-panel">
+        <div class="card">
+          <div class="card-head">
+            <h3>实验 B：短均线高频 (5/10) vs 长均线低频 (20/60) 手续费摩擦</h3>
+            <span class="badge-note">单边费率 0.05% / 0.10% / 0.50%</span>
+          </div>
+          <div id="exp-b-bars" class="bar-chart-box"></div>
+          <div id="exp-b-table" class="table-wrap"></div>
+          <h4>自动解读</h4>
+          <ul id="exp-b-notes" class="notes-list"></ul>
+        </div>
+      </div>
+
+      <div id="tab-exp-c" class="tab-panel">
+        <div class="card">
+          <div class="card-head">
+            <h3>实验 C：样本内外“闭卷考”防过拟合测试</h3>
+            <span id="exp-c-best-badge" class="badge-note">-</span>
+          </div>
+          <div id="exp-c-split" class="split-timeline"></div>
+          <div id="exp-c-table" class="table-wrap"></div>
+          <h4>自动解读</h4>
+          <ul id="exp-c-notes" class="notes-list"></ul>
+          <h4>训练集网格寻优 Top 10 参数组合</h4>
+          <div id="exp-c-grid-table" class="table-wrap"></div>
+        </div>
+      </div>
+
+      <div id="tab-details" class="tab-panel">
+        <div class="card">
+          <div class="card-head">
+            <h3>逐笔交易记录</h3>
+            <span id="trades-count-badge" class="badge-note">0 笔</span>
+          </div>
+          <div id="trades-table" class="table-wrap"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>Backtesting.py 原生交互式回测图</h3>
+            <a id="open-bokeh-link" class="btn btn-ghost hidden" href="#" target="_blank" rel="noopener">新窗口打开</a>
+          </div>
+          <div id="bokeh-container" class="bokeh-wrap">
+            <p class="muted">运行“完整分析与 3 组实验”后，将在此嵌入交互式 HTML 图表。</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Markdown 总结报告预览</h3>
+          <pre id="markdown-preview" class="markdown-pre">尚未生成报告。</pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="chart-tooltip" class="tooltip hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
