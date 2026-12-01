@@ -59,8 +59,33 @@ function syncSliderLabels() {
   $("sl-val").textContent = sl === 0 ? "关闭 (0%)" : `${sl}%`;
 }
 
+function syncQuickChips() {
+  const sym = $("symbol").value.trim().toUpperCase();
+  const src = $("source").value;
+  document.querySelectorAll(".chip").forEach((chip) => {
+    const matched =
+      chip.dataset.symbol.toUpperCase() === sym &&
+      chip.dataset.source === src;
+    chip.classList.toggle("active", matched);
+  });
+}
+
+function syncDemoNotice(isDemo) {
+  const active = Boolean(isDemo);
+  const banner = $("demo-banner");
+  const demoPill = $("demo-pill");
+  if (banner) {
+    banner.classList.toggle("hidden", !active);
+  }
+  if (demoPill) {
+    demoPill.classList.toggle("hidden", !active);
+  }
+}
+
 function buildRequest(runExperiments) {
   const slPct = Number($("stop_loss_pct").value);
+  const rawCash = $("cash").value.trim();
+  const parsedCash = rawCash === "" ? NaN : Number(rawCash);
   return {
     symbol: $("symbol").value.trim() || "SPY",
     source: $("source").value,
@@ -69,7 +94,7 @@ function buildRequest(runExperiments) {
     end: $("end").value || null,
     refresh: $("refresh").checked,
     demo: $("demo").checked,
-    cash: Number($("cash").value) || 100000,
+    cash: parsedCash,
     commission: Number($("commission").value),
     fast_window: Number($("fast_window").value),
     slow_window: Number($("slow_window").value),
@@ -108,7 +133,7 @@ function renderTable(containerId, rows) {
                 ? v.toFixed(2)
                 : String(v);
             let cls = "";
-            if (c.includes("Return") && typeof v === "number") {
+            if ((c.includes("Return") || c.includes("收益") || c.includes("盈亏")) && typeof v === "number") {
               cls = v > 0 ? "val-pos" : v < 0 ? "val-neg" : "";
             }
             return `<td class="${cls}">${escapeHtml(txt)}</td>`;
@@ -211,7 +236,7 @@ function renderLineChart(containerId, config) {
     .join("");
 
   container.innerHTML = `
-    <svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none">
+    <svg viewBox="0 0 ${width} ${height}" style="width:100%;height:auto;display:block;">
       ${gridSvg}
       ${xAxisSvg}
       ${pathsSvg}
@@ -238,8 +263,19 @@ function renderLineChart(containerId, config) {
 
     tooltip.innerHTML = formatTooltip(idx);
     tooltip.classList.remove("hidden");
-    const left = Math.min(window.innerWidth - 230, evt.clientX + 14);
-    const top = Math.max(10, evt.clientY - 24);
+
+    const tipW = tooltip.offsetWidth || 220;
+    const tipH = tooltip.offsetHeight || 90;
+    let left = evt.clientX + 14;
+    if (left + tipW > window.innerWidth - 10) {
+      left = Math.max(10, evt.clientX - tipW - 14);
+    }
+    let top = evt.clientY - 24;
+    if (top + tipH > window.innerHeight - 10) {
+      top = Math.max(10, window.innerHeight - tipH - 10);
+    }
+    top = Math.max(10, top);
+
     tooltip.style.left = `${left}px`;
     tooltip.style.top = `${top}px`;
   });
@@ -298,6 +334,8 @@ function renderAll(payload) {
   state.lastPayload = payload;
   const { meta, baseline, experiment_a, experiment_b, experiment_c, artifacts } = payload;
 
+  syncDemoNotice(meta.is_demo);
+
   const pill = $("status-pill");
   const modeLabel = meta.is_demo ? "离线合成演示 (--demo)" : `${meta.source}${meta.from_cache ? " · 缓存命中" : " · 实时拉取"}`;
   pill.textContent = `${meta.symbol} · ${modeLabel} · ${meta.start_date} ~ ${meta.end_date} (${meta.rows} 日)`;
@@ -313,9 +351,24 @@ function renderAll(payload) {
 
   const s = baseline.series;
   const markers = [];
+  const tradeEventsByDate = new Map();
   for (const tr of baseline.trades) {
     markers.push({ date: tr.entry_time, price: tr.entry_price, type: "buy" });
     markers.push({ date: tr.exit_time, price: tr.exit_price, type: "sell" });
+
+    if (!tradeEventsByDate.has(tr.entry_time)) {
+      tradeEventsByDate.set(tr.entry_time, []);
+    }
+    tradeEventsByDate.get(tr.entry_time).push({ type: "买入", price: tr.entry_price });
+
+    if (!tradeEventsByDate.has(tr.exit_time)) {
+      tradeEventsByDate.set(tr.exit_time, []);
+    }
+    tradeEventsByDate.get(tr.exit_time).push({
+      type: "卖出",
+      price: tr.exit_price,
+      returnPct: tr.return_pct,
+    });
   }
 
   renderLineChart("price-chart-box", {
@@ -326,12 +379,28 @@ function renderAll(payload) {
       { values: s.slow_sma, color: "#a78bfa", width: 1.4 },
     ],
     markers,
-    formatTooltip: (i) => `
-      <div><strong>${s.dates[i]}</strong></div>
-      <div>收盘价: ${formatNum(s.close[i], "", 2)}</div>
-      <div>SMA(${meta.fast_window}): ${formatNum(s.fast_sma[i], "", 2)}</div>
-      <div>SMA(${meta.slow_window}): ${formatNum(s.slow_sma[i], "", 2)}</div>
-    `,
+    formatTooltip: (i) => {
+      const dt = s.dates[i];
+      const events = tradeEventsByDate.get(dt) || [];
+      const eventsHtml = events
+        .map((ev) => {
+          const color = ev.type === "买入" ? "#10b981" : "#ef4444";
+          const retTxt =
+            ev.returnPct !== undefined && ev.returnPct !== null
+              ? ` (${ev.returnPct >= 0 ? "+" : ""}${Number(ev.returnPct).toFixed(2)}%)`
+              : "";
+          return `<div style="margin-top:3px;color:${color};"><strong>${ev.type}成交:</strong> ${formatNum(ev.price, "", 2)}${retTxt}</div>`;
+        })
+        .join("");
+
+      return `
+        <div><strong>${dt}</strong></div>
+        <div>收盘价: ${formatNum(s.close[i], "", 2)}</div>
+        <div>SMA(${meta.fast_window}): ${formatNum(s.fast_sma[i], "", 2)}</div>
+        <div>SMA(${meta.slow_window}): ${formatNum(s.slow_sma[i], "", 2)}</div>
+        ${eventsHtml}
+      `;
+    },
   });
 
   renderLineChart("equity-chart-box", {
@@ -364,6 +433,8 @@ function renderAll(payload) {
     }))
   );
 
+  const fastOnlyHint = "当前仅运行了基准快速回测，请点击“运行完整分析与 3 组实验”刷新数据";
+
   if (experiment_a) {
     renderComparisonBars(
       "exp-a-bars",
@@ -374,6 +445,10 @@ function renderAll(payload) {
     );
     renderTable("exp-a-table", experiment_a.rows);
     renderNotes("exp-a-notes", experiment_a.interpretations);
+  } else {
+    $("exp-a-bars").innerHTML = "";
+    $("exp-a-table").innerHTML = `<p class="muted">${fastOnlyHint}</p>`;
+    $("exp-a-notes").innerHTML = `<li class="muted">${fastOnlyHint}</li>`;
   }
 
   if (experiment_b) {
@@ -387,6 +462,10 @@ function renderAll(payload) {
     );
     renderTable("exp-b-table", experiment_b.rows);
     renderNotes("exp-b-notes", experiment_b.interpretations);
+  } else {
+    $("exp-b-bars").innerHTML = "";
+    $("exp-b-table").innerHTML = `<p class="muted">${fastOnlyHint}</p>`;
+    $("exp-b-notes").innerHTML = `<li class="muted">${fastOnlyHint}</li>`;
   }
 
   if (experiment_c) {
@@ -404,26 +483,48 @@ function renderAll(payload) {
     renderTable("exp-c-table", experiment_c.summary_rows);
     renderNotes("exp-c-notes", experiment_c.interpretations);
     renderTable("exp-c-grid-table", experiment_c.grid_top_rows);
+  } else {
+    $("exp-c-best-badge").textContent = "-";
+    $("exp-c-split").innerHTML = "";
+    $("exp-c-table").innerHTML = `<p class="muted">${fastOnlyHint}</p>`;
+    $("exp-c-notes").innerHTML = `<li class="muted">${fastOnlyHint}</li>`;
+    $("exp-c-grid-table").innerHTML = "";
   }
 
+  const dl = $("download-report-btn");
+  const openLink = $("open-bokeh-link");
   if (artifacts) {
-    const dl = $("download-report-btn");
     dl.href = `${artifacts.report_url}?t=${Date.now()}`;
     dl.download = `${meta.symbol}_report.md`;
     dl.classList.remove("hidden");
 
-    const openLink = $("open-bokeh-link");
     openLink.href = `${artifacts.bokeh_html_url}?t=${Date.now()}`;
     openLink.classList.remove("hidden");
 
     $("bokeh-container").innerHTML = `<iframe src="${artifacts.bokeh_html_url}?t=${Date.now()}" title="Backtesting.py 交互式图表"></iframe>`;
     $("markdown-preview").textContent = artifacts.markdown_report;
+  } else {
+    dl.classList.add("hidden");
+    dl.setAttribute("href", "#");
+    openLink.classList.add("hidden");
+    openLink.setAttribute("href", "#");
+    $("bokeh-container").innerHTML = `<p class="muted">${fastOnlyHint}。</p>`;
+    $("markdown-preview").textContent = `${fastOnlyHint}。`;
   }
 }
 
 async function runAnalysis(runExperiments) {
   showError("");
   const reqBody = buildRequest(runExperiments);
+
+  if (Number.isNaN(reqBody.cash) || reqBody.cash < 1000) {
+    showError("初始资金必须为不小于 1000 的数字。");
+    return;
+  }
+  if (reqBody.start && reqBody.end && reqBody.start >= reqBody.end) {
+    showError("开始日期必须严格早于结束日期。");
+    return;
+  }
   if (reqBody.fast_window >= reqBody.slow_window) {
     showError(`短期均线 (${reqBody.fast_window}) 必须严格小于长期均线 (${reqBody.slow_window})。`);
     return;
@@ -439,10 +540,31 @@ async function runAnalysis(runExperiments) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(reqBody),
     });
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.detail || `请求失败 (${res.status})`);
+
+    const rawText = await res.text();
+    let data = null;
+    if (rawText) {
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        data = null;
+      }
     }
+
+    if (!res.ok) {
+      const detail =
+        data && data.detail
+          ? typeof data.detail === "string"
+            ? data.detail
+            : JSON.stringify(data.detail)
+          : rawText.slice(0, 200).trim();
+      throw new Error(detail ? `请求失败 (${res.status}): ${detail}` : `请求失败 (${res.status})`);
+    }
+
+    if (!data) {
+      throw new Error(`服务器返回了非 JSON 响应 (${res.status}): ${rawText.slice(0, 120).trim()}`);
+    }
+
     renderAll(data);
   } catch (err) {
     showError(err.message);
@@ -461,12 +583,20 @@ function initUI() {
   });
   syncSliderLabels();
 
+  $("symbol").addEventListener("input", syncQuickChips);
+  $("source").addEventListener("change", syncQuickChips);
+  syncQuickChips();
+
+  $("demo").addEventListener("change", () => {
+    syncDemoNotice($("demo").checked);
+  });
+  syncDemoNotice($("demo").checked);
+
   document.querySelectorAll(".chip").forEach((chip) => {
     chip.addEventListener("click", () => {
-      document.querySelectorAll(".chip").forEach((c) => c.classList.remove("active"));
-      chip.classList.add("active");
       $("symbol").value = chip.dataset.symbol;
       $("source").value = chip.dataset.source;
+      syncQuickChips();
     });
   });
 

@@ -16,6 +16,7 @@
       </div>
     </div>
     <div class="topbar-meta">
+      <span id="demo-pill" class="pill pill-warn">当前使用离线合成数据</span>
       <span id="status-pill" class="pill pill-neutral">就绪 · 次日开盘成交（无未来函数）</span>
       <a id="download-report-btn" class="btn btn-ghost hidden" href="#" download>下载 Markdown 报告</a>
     </div>
@@ -135,6 +136,10 @@
     </aside>
 
     <section class="workspace">
+      <div id="demo-banner" class="alert" style="margin-top:0;background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.5);color:#fde68a;">
+        <strong>离线模式提示：</strong>当前使用离线合成数据（<code>--demo</code>），适合无外网环境验证策略逻辑；取消左侧“离线演示模式”勾选即可拉取真实行情。
+      </div>
+
       <div id="loading-bar" class="loading-bar hidden">
         <div class="spinner"></div>
         <span>正在运行回测与对照实验，请稍候...</span>
