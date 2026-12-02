@@ -144,24 +144,56 @@ def _fetch_from_yfinance(
     return raw
 
 
+def _to_exchange_symbol(symbol: str) -> str:
+    """为 6 位 A 股/ETF 代码补全交易所前缀（sh/sz）。"""
+    clean = symbol.strip().lower()
+    if clean.startswith(("sh", "sz")):
+        return clean
+    prefix = "sh" if clean.startswith(("5", "6")) else "sz"
+    return f"{prefix}{clean}"
+
+
 def _fetch_from_akshare(
     symbol: str,
     start: Optional[str] = None,
     end: Optional[str] = None,
 ) -> pd.DataFrame:
-    """从 akshare 拉取 A 股 ETF 后复权（adjust='hfq'）日线行情。"""
+    """从 akshare 拉取 A 股 ETF 后复权（adjust='hfq'）日线行情。
+
+    优先使用东方财富接口；若遇到限流或断连，自动降级至腾讯后复权接口。
+    """
     import akshare as ak
 
     start_date = start.replace("-", "") if start else "20150101"
     end_date = end.replace("-", "") if end else "20500101"
 
-    raw = ak.fund_etf_hist_em(
-        symbol=symbol,
-        period="daily",
-        start_date=start_date,
-        end_date=end_date,
-        adjust="hfq",
-    )
+    raw = pd.DataFrame()
+    em_error: Optional[Exception] = None
+    try:
+        raw = ak.fund_etf_hist_em(
+            symbol=symbol,
+            period="daily",
+            start_date=start_date,
+            end_date=end_date,
+            adjust="hfq",
+        )
+    except Exception as exc:
+        em_error = exc
+
+    if raw is None or raw.empty:
+        tx_symbol = _to_exchange_symbol(symbol)
+        try:
+            raw = ak.stock_zh_a_hist_tx(
+                symbol=tx_symbol,
+                start_date=start_date,
+                end_date=end_date,
+                adjust="hfq",
+            )
+        except Exception as tx_exc:
+            raise RuntimeError(
+                f"akshare 拉取标的 {symbol} 失败（东财: {em_error}; 腾讯: {tx_exc}）。"
+            ) from tx_exc
+
     if raw is None or raw.empty:
         raise RuntimeError(f"akshare 未返回标的 {symbol} 的有效行情数据。")
     return raw

@@ -559,3 +559,65 @@ th {
   color: var(--text);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
 }
+
+.showcase-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  gap: 12px;
+}
+
+.showcase-card {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition: 0.15s ease;
+}
+
+.showcase-card:hover,
+.showcase-card.active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.25);
+}
+
+.showcase-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.showcase-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.showcase-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  font-size: 12px;
+}
+
+.showcase-metric-item span {
+  display: block;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.showcase-metric-item strong {
+  font-size: 13.5px;
+}
+
+.showcase-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}

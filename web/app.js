@@ -55,8 +55,16 @@ function showError(msg) {
 function syncSliderLabels() {
   $("fast-val").textContent = `${$("fast_window").value} 日`;
   $("slow-val").textContent = `${$("slow_window").value} 日`;
+  $("bb-window-val").textContent = `${$("bb_window").value} 日`;
+  $("bb-std-val").textContent = `${Number($("bb_std").value).toFixed(1)}σ`;
   const sl = Number($("stop_loss_pct").value);
   $("sl-val").textContent = sl === 0 ? "关闭 (0%)" : `${sl}%`;
+}
+
+function syncStrategyUI() {
+  const isBB = $("strategy_type").value === "bollinger_mr";
+  $("sma-params").classList.toggle("hidden", isBB);
+  $("bb-params").classList.toggle("hidden", !isBB);
 }
 
 function syncQuickChips() {
@@ -96,8 +104,11 @@ function buildRequest(runExperiments) {
     demo: $("demo").checked,
     cash: parsedCash,
     commission: Number($("commission").value),
+    strategy_type: $("strategy_type").value,
     fast_window: Number($("fast_window").value),
     slow_window: Number($("slow_window").value),
+    bb_window: Number($("bb_window").value),
+    bb_std: Number($("bb_std").value),
     stop_loss: slPct === 0 ? null : slPct / 100.0,
     run_experiments: runExperiments,
   };
@@ -371,13 +382,49 @@ function renderAll(payload) {
     });
   }
 
+  const isBB = meta.strategy_type === "bollinger_mr";
+  $("price-chart-title").textContent = isBB
+    ? "价格走势、布林带上下轨与买卖点"
+    : "价格走势、双均线与买卖点";
+  $("price-chart-legend").innerHTML = isBB
+    ? `
+      <span><i class="dot dot-price"></i>收盘价</span>
+      <span><i class="dot dot-sell"></i>布林上轨</span>
+      <span><i class="dot dot-slow"></i>布林中轨</span>
+      <span><i class="dot dot-buy"></i>布林下轨</span>
+      <span><i class="dot dot-buy"></i>买入</span>
+      <span><i class="dot dot-sell"></i>卖出</span>
+    `
+    : `
+      <span><i class="dot dot-price"></i>收盘价</span>
+      <span><i class="dot dot-fast"></i>短期均线</span>
+      <span><i class="dot dot-slow"></i>长期均线</span>
+      <span><i class="dot dot-buy"></i>买入</span>
+      <span><i class="dot dot-sell"></i>卖出</span>
+    `;
+  $("equity-strategy-legend").textContent = isBB
+    ? "布林带均值回归 + 止损策略"
+    : "双均线 + 止损策略";
+  $("exp-b-title").textContent = isBB
+    ? "实验 B：紧轨道高频 (10/1.5σ) vs 宽轨道低频 (20/2.0σ) 手续费摩擦"
+    : "实验 B：短均线高频 (5/10) vs 长均线低频 (20/60) 手续费摩擦";
+
+  const priceLines = isBB
+    ? [
+        { values: s.close, color: "#e2e8f0", width: 1.7 },
+        { values: s.bb_upper, color: "#f87171", width: 1.2 },
+        { values: s.bb_mid, color: "#a78bfa", width: 1.4 },
+        { values: s.bb_lower, color: "#34d399", width: 1.2 },
+      ]
+    : [
+        { values: s.close, color: "#e2e8f0", width: 1.7 },
+        { values: s.fast_sma, color: "#f59e0b", width: 1.4 },
+        { values: s.slow_sma, color: "#a78bfa", width: 1.4 },
+      ];
+
   renderLineChart("price-chart-box", {
     dates: s.dates,
-    lines: [
-      { values: s.close, color: "#e2e8f0", width: 1.7 },
-      { values: s.fast_sma, color: "#f59e0b", width: 1.4 },
-      { values: s.slow_sma, color: "#a78bfa", width: 1.4 },
-    ],
+    lines: priceLines,
     markers,
     formatTooltip: (i) => {
       const dt = s.dates[i];
@@ -393,11 +440,21 @@ function renderAll(payload) {
         })
         .join("");
 
+      const indicatorRows = isBB
+        ? `
+          <div>布林上轨: ${formatNum(s.bb_upper[i], "", 2)}</div>
+          <div>布林中轨(${meta.bb_window}): ${formatNum(s.bb_mid[i], "", 2)}</div>
+          <div>布林下轨: ${formatNum(s.bb_lower[i], "", 2)}</div>
+        `
+        : `
+          <div>SMA(${meta.fast_window}): ${formatNum(s.fast_sma[i], "", 2)}</div>
+          <div>SMA(${meta.slow_window}): ${formatNum(s.slow_sma[i], "", 2)}</div>
+        `;
+
       return `
         <div><strong>${dt}</strong></div>
         <div>收盘价: ${formatNum(s.close[i], "", 2)}</div>
-        <div>SMA(${meta.fast_window}): ${formatNum(s.fast_sma[i], "", 2)}</div>
-        <div>SMA(${meta.slow_window}): ${formatNum(s.slow_sma[i], "", 2)}</div>
+        ${indicatorRows}
         ${eventsHtml}
       `;
     },
@@ -454,11 +511,22 @@ function renderAll(payload) {
   if (experiment_b) {
     renderComparisonBars(
       "exp-b-bars",
-      experiment_b.rows.map((r) => ({
-        label: `${r["策略类型"].includes("5/10") ? "5/10" : "20/60"} (${r["单边手续费"]})`,
-        value: r["Return [%]"],
-        color: r["策略类型"].includes("5/10") ? "#f59e0b" : "#38bdf8",
-      }))
+      experiment_b.rows.map((r) => {
+        const stratName = String(r["策略类型"] || "");
+        const isHighFreq = stratName.includes("5/10") || stratName.includes("10/1.5");
+        const shortTag = stratName.includes("5/10")
+          ? "5/10"
+          : stratName.includes("20/60")
+          ? "20/60"
+          : stratName.includes("10/1.5")
+          ? "10/1.5σ"
+          : "20/2.0σ";
+        return {
+          label: `${shortTag} (${r["单边手续费"]})`,
+          value: r["Return [%]"],
+          color: isHighFreq ? "#f59e0b" : "#38bdf8",
+        };
+      })
     );
     renderTable("exp-b-table", experiment_b.rows);
     renderNotes("exp-b-notes", experiment_b.interpretations);
@@ -469,7 +537,8 @@ function renderAll(payload) {
   }
 
   if (experiment_c) {
-    $("exp-c-best-badge").textContent = `训练集最优: ${experiment_c.best_fast}/${experiment_c.best_slow}`;
+    const bestLabel = experiment_c.best_param_label || `${experiment_c.best_fast}/${experiment_c.best_slow}`;
+    $("exp-c-best-badge").textContent = `训练集最优: ${bestLabel}`;
     $("exp-c-split").innerHTML = `
       <div class="split-block split-train">
         <strong>训练集 (前 60% In-Sample)</strong>
@@ -511,6 +580,99 @@ function renderAll(payload) {
     $("bokeh-container").innerHTML = `<p class="muted">${fastOnlyHint}。</p>`;
     $("markdown-preview").textContent = `${fastOnlyHint}。`;
   }
+
+  syncShowcaseActive(meta);
+}
+
+function syncShowcaseActive(meta) {
+  document.querySelectorAll(".showcase-card").forEach((card) => {
+    const isMatch =
+      meta &&
+      !meta.is_demo &&
+      card.dataset.symbol === meta.symbol &&
+      card.dataset.source === meta.source;
+    card.classList.toggle("active", Boolean(isMatch));
+  });
+}
+
+function renderCachedShowcase(items) {
+  const section = $("cached-showcase");
+  const grid = $("cached-showcase-grid");
+  if (!section || !grid) return;
+
+  if (!items || !items.length) {
+    section.classList.add("hidden");
+    grid.innerHTML = "";
+    return;
+  }
+
+  section.classList.remove("hidden");
+  grid.innerHTML = items
+    .map((item) => {
+      const retCls = item.return_pct > 0 ? "val-pos" : item.return_pct < 0 ? "val-neg" : "";
+      const bhCls = item.buy_hold_return_pct > 0 ? "val-pos" : item.buy_hold_return_pct < 0 ? "val-neg" : "";
+      return `
+        <article class="showcase-card" data-symbol="${escapeHtml(item.symbol)}" data-source="${escapeHtml(item.source)}">
+          <div class="showcase-head">
+            <span class="showcase-title">${escapeHtml(item.symbol)} · ${escapeHtml(item.label)}</span>
+            <span class="badge-note">${escapeHtml(item.source)} 后复权</span>
+          </div>
+          <div class="showcase-metrics">
+            <div class="showcase-metric-item">
+              <span>策略总收益</span>
+              <strong class="${retCls}">${formatNum(item.return_pct, "%")}</strong>
+            </div>
+            <div class="showcase-metric-item">
+              <span>买入持有</span>
+              <strong class="${bhCls}">${formatNum(item.buy_hold_return_pct, "%")}</strong>
+            </div>
+            <div class="showcase-metric-item">
+              <span>最大回撤</span>
+              <strong class="val-neg">${formatNum(item.max_drawdown_pct, "%")}</strong>
+            </div>
+            <div class="showcase-metric-item">
+              <span>夏普 / 交易</span>
+              <strong>${formatNum(item.sharpe_ratio, "")} / ${item.trades}次</strong>
+            </div>
+          </div>
+          <div class="showcase-actions">
+            <span>${escapeHtml(item.start_date)} ~ ${escapeHtml(item.end_date)} (${item.rows}日)</span>
+            <button type="button" class="btn btn-ghost showcase-load-btn" data-symbol="${escapeHtml(item.symbol)}" data-source="${escapeHtml(item.source)}">
+              查看实盘完整分析
+            </button>
+          </div>
+        </article>
+      `;
+    })
+    .join("");
+
+  grid.querySelectorAll(".showcase-load-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $("symbol").value = btn.dataset.symbol;
+      $("source").value = btn.dataset.source;
+      $("demo").checked = false;
+      $("start").value = "";
+      $("end").value = "";
+      syncQuickChips();
+      syncDemoNotice(false);
+      runAnalysis(true);
+    });
+  });
+
+  if (state.lastPayload) {
+    syncShowcaseActive(state.lastPayload.meta);
+  }
+}
+
+async function loadCachedShowcase() {
+  try {
+    const res = await fetch("/api/cached");
+    if (!res.ok) return;
+    const data = await res.json();
+    renderCachedShowcase(data.items || []);
+  } catch {
+    // 忽略展示区异步加载异常，不影响主回测功能
+  }
 }
 
 async function runAnalysis(runExperiments) {
@@ -525,7 +687,7 @@ async function runAnalysis(runExperiments) {
     showError("开始日期必须严格早于结束日期。");
     return;
   }
-  if (reqBody.fast_window >= reqBody.slow_window) {
+  if (reqBody.strategy_type === "sma_cross" && reqBody.fast_window >= reqBody.slow_window) {
     showError(`短期均线 (${reqBody.fast_window}) 必须严格小于长期均线 (${reqBody.slow_window})。`);
     return;
   }
@@ -566,6 +728,9 @@ async function runAnalysis(runExperiments) {
     }
 
     renderAll(data);
+    if (!reqBody.demo && reqBody.run_experiments) {
+      loadCachedShowcase();
+    }
   } catch (err) {
     showError(err.message);
     $("status-pill").textContent = "执行失败 · 请检查参数或切换离线演示模式";
@@ -578,10 +743,13 @@ async function runAnalysis(runExperiments) {
 }
 
 function initUI() {
-  ["fast_window", "slow_window", "stop_loss_pct"].forEach((id) => {
+  ["fast_window", "slow_window", "bb_window", "bb_std", "stop_loss_pct"].forEach((id) => {
     $(id).addEventListener("input", syncSliderLabels);
   });
   syncSliderLabels();
+
+  $("strategy_type").addEventListener("change", syncStrategyUI);
+  syncStrategyUI();
 
   $("symbol").addEventListener("input", syncQuickChips);
   $("source").addEventListener("change", syncQuickChips);
@@ -612,6 +780,8 @@ function initUI() {
   $("run-full-btn").addEventListener("click", () => runAnalysis(true));
   $("run-fast-btn").addEventListener("click", () => runAnalysis(false));
 
+  // 加载本地已缓存实盘标的（如 518880 黄金ETF / 513100 纳指ETF）
+  loadCachedShowcase();
   // 页面加载时自动用默认配置跑一次完整演示回测
   runAnalysis(true);
 }

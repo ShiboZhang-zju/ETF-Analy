@@ -12,8 +12,10 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from src.data_loader import load_etf_data
+from src.data_loader import load_etf_data, standardize_ohlcv
 from src.experiments import (
+    DEFAULT_BB_STD,
+    DEFAULT_BB_WINDOW,
     DEFAULT_CASH,
     DEFAULT_COMMISSION,
     DEFAULT_FAST,
@@ -32,12 +34,21 @@ from src.report import (
     generate_markdown_report,
     save_baseline_plot,
 )
-from src.strategies import compute_sma
+from src.strategies import StrategyType, compute_bollinger_bands, compute_sma
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 WEB_DIR = BASE_DIR / "web"
 OUTPUT_DIR = BASE_DIR / "outputs"
 DATA_DIR = BASE_DIR / "data"
+
+SYMBOL_LABELS: dict[str, str] = {
+    "SPY": "标普500 ETF",
+    "QQQ": "纳指100 ETF",
+    "510300": "沪深300 ETF",
+    "510500": "中证500 ETF",
+    "518880": "黄金 ETF",
+    "513100": "纳指 ETF",
+}
 
 WEB_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -64,8 +75,11 @@ class AnalyzeRequest(BaseModel):
     demo: bool = True
     cash: float = Field(default=DEFAULT_CASH, gt=0)
     commission: float = Field(default=DEFAULT_COMMISSION, ge=0, lt=0.1)
+    strategy_type: StrategyType = "sma_cross"
     fast_window: int = Field(default=DEFAULT_FAST, ge=1, le=250)
     slow_window: int = Field(default=DEFAULT_SLOW, ge=2, le=500)
+    bb_window: int = Field(default=DEFAULT_BB_WINDOW, ge=5, le=250)
+    bb_std: float = Field(default=DEFAULT_BB_STD, gt=0.1, le=5.0)
     stop_loss: Optional[float] = Field(default=DEFAULT_STOP_LOSS, ge=0, lt=1)
     run_experiments: bool = True
 
@@ -128,11 +142,67 @@ def health_check() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/api/cached")
+def list_cached_etfs() -> dict[str, Any]:
+    """列出本地已缓存的实盘 ETF 行情及基准回测摘要，供前端展示与一键切换。"""
+    if not DATA_DIR.exists():
+        return {"items": []}
+
+    items: list[dict[str, Any]] = []
+    for csv_path in sorted(DATA_DIR.glob("*.csv")):
+        stem = csv_path.stem
+        if "_" not in stem:
+            continue
+        source, symbol = stem.split("_", 1)
+        if source not in {"yfinance", "akshare"}:
+            continue
+        try:
+            raw_df = pd.read_csv(csv_path, index_col=0, parse_dates=True)
+            df = standardize_ohlcv(raw_df)
+            if len(df) <= DEFAULT_SLOW + 2:
+                continue
+            _, stats = run_baseline(
+                data=df,
+                cash=DEFAULT_CASH,
+                commission=DEFAULT_COMMISSION,
+                fast_window=DEFAULT_FAST,
+                slow_window=DEFAULT_SLOW,
+                stop_loss=DEFAULT_STOP_LOSS,
+            )
+        except Exception:
+            continue
+
+        items.append(
+            {
+                "symbol": symbol,
+                "label": SYMBOL_LABELS.get(symbol, symbol),
+                "source": source,
+                "rows": len(df),
+                "start_date": df.index.min().strftime("%Y-%m-%d"),
+                "end_date": df.index.max().strftime("%Y-%m-%d"),
+                "return_pct": _clean_value(float(stats["Return [%]"])),
+                "buy_hold_return_pct": _clean_value(float(stats["Buy & Hold Return [%]"])),
+                "max_drawdown_pct": _clean_value(float(stats["Max. Drawdown [%]"])),
+                "sharpe_ratio": _clean_value(stats.get("Sharpe Ratio")),
+                "trades": int(stats["# Trades"]),
+                "has_report": (OUTPUT_DIR / f"{symbol}_report.md").exists(),
+                "report_url": f"/outputs/{symbol}_report.md",
+                "has_html": (OUTPUT_DIR / f"{symbol}_baseline.html").exists(),
+                "html_url": f"/outputs/{symbol}_baseline.html",
+            }
+        )
+
+    # 优先将 518880（黄金）和 513100（纳指）排在前面展示
+    priority = {"518880": 0, "513100": 1}
+    items.sort(key=lambda item: (priority.get(item["symbol"], 99), item["symbol"]))
+    return {"items": items}
+
+
 @app.post("/api/analyze")
 def run_analysis(req: AnalyzeRequest) -> dict[str, Any]:
     """执行基准回测及（可选）三组对照实验，返回结构化 JSON 结果。"""
     symbol = req.symbol.strip().upper() if req.source == "yfinance" else req.symbol.strip()
-    if req.fast_window >= req.slow_window:
+    if req.strategy_type == "sma_cross" and req.fast_window >= req.slow_window:
         raise HTTPException(
             status_code=422,
             detail=f"短期均线 ({req.fast_window}) 必须严格小于长期均线 ({req.slow_window})。",
@@ -157,10 +227,11 @@ def run_analysis(req: AnalyzeRequest) -> dict[str, Any]:
             detail=f"行情数据加载失败：{exc}。如遇外网限流或无法访问，可勾选“离线演示模式 (--demo)”体验完整功能。",
         ) from exc
 
-    if len(df) <= req.slow_window + 2:
+    min_bars = req.bb_window if req.strategy_type == "bollinger_mr" else req.slow_window
+    if len(df) <= min_bars + 2:
         raise HTTPException(
             status_code=422,
-            detail=f"当前区间仅有 {len(df)} 条交易日，不足以计算慢均线 SMA({req.slow_window})。",
+            detail=f"当前区间仅有 {len(df)} 条交易日，不足以计算周期窗口 ({min_bars})。",
         )
 
     bt_base, base_stats = run_baseline(
@@ -170,13 +241,33 @@ def run_analysis(req: AnalyzeRequest) -> dict[str, Any]:
         fast_window=req.fast_window,
         slow_window=req.slow_window,
         stop_loss=stop_loss,
+        strategy_type=req.strategy_type,
+        bb_window=req.bb_window,
+        bb_std=req.bb_std,
     )
 
     equity_curve = base_stats["_equity_curve"]
-    fast_series = compute_sma(df["Close"], req.fast_window)
-    slow_series = compute_sma(df["Close"], req.slow_window)
     first_close = float(df["Close"].iloc[0])
     buy_hold_equity = [round(float(req.cash * (c / first_close)), 2) for c in df["Close"]]
+
+    series_payload: dict[str, Any] = {
+        "dates": df.index.strftime("%Y-%m-%d").tolist(),
+        "close": [round(float(x), 4) for x in df["Close"]],
+        "equity": [round(float(x), 2) for x in equity_curve["Equity"]],
+        "buy_hold_equity": buy_hold_equity,
+    }
+    if req.strategy_type == "bollinger_mr":
+        bb_upper, bb_mid, bb_lower = compute_bollinger_bands(
+            df["Close"], window=req.bb_window, num_std=req.bb_std
+        )
+        series_payload["bb_upper"] = [_clean_value(x) for x in bb_upper]
+        series_payload["bb_mid"] = [_clean_value(x) for x in bb_mid]
+        series_payload["bb_lower"] = [_clean_value(x) for x in bb_lower]
+    else:
+        fast_series = compute_sma(df["Close"], req.fast_window)
+        slow_series = compute_sma(df["Close"], req.slow_window)
+        series_payload["fast_sma"] = [_clean_value(x) for x in fast_series]
+        series_payload["slow_sma"] = [_clean_value(x) for x in slow_series]
 
     baseline_metrics = {
         "return_pct": _clean_value(float(base_stats["Return [%]"])),
@@ -193,6 +284,7 @@ def run_analysis(req: AnalyzeRequest) -> dict[str, Any]:
         "meta": {
             "symbol": symbol,
             "source": req.source,
+            "strategy_type": req.strategy_type,
             "is_demo": req.demo,
             "from_cache": from_cache,
             "cache_path": str(cache_path) if cache_path else None,
@@ -203,19 +295,14 @@ def run_analysis(req: AnalyzeRequest) -> dict[str, Any]:
             "commission": req.commission,
             "fast_window": req.fast_window,
             "slow_window": req.slow_window,
+            "bb_window": req.bb_window,
+            "bb_std": req.bb_std,
             "stop_loss": stop_loss,
         },
         "baseline": {
             "metrics": baseline_metrics,
             "interpretations": _interpret_baseline(base_stats),
-            "series": {
-                "dates": df.index.strftime("%Y-%m-%d").tolist(),
-                "close": [round(float(x), 4) for x in df["Close"]],
-                "fast_sma": [_clean_value(x) for x in fast_series],
-                "slow_sma": [_clean_value(x) for x in slow_series],
-                "equity": [round(float(x), 2) for x in equity_curve["Equity"]],
-                "buy_hold_equity": buy_hold_equity,
-            },
+            "series": series_payload,
             "trades": _serialize_trades(base_stats["_trades"]),
         },
     }
@@ -227,17 +314,29 @@ def run_analysis(req: AnalyzeRequest) -> dict[str, Any]:
             commission=req.commission,
             fast_window=req.fast_window,
             slow_window=req.slow_window,
+            strategy_type=req.strategy_type,
+            bb_window=req.bb_window,
+            bb_std=req.bb_std,
         )
         exp_b_df = run_experiment_b_commission(
             data=df,
             cash=req.cash,
             stop_loss=stop_loss,
+            strategy_type=req.strategy_type,
         )
         exp_c = run_experiment_c_oos(
             data=df,
             cash=req.cash,
             commission=req.commission,
             stop_loss=stop_loss,
+            strategy_type=req.strategy_type,
+        )
+
+        sl_label = "关闭止损" if stop_loss is None else f"{stop_loss * 100:.0f}% 硬止损"
+        strategy_label = (
+            f"布林带均值回归 {req.bb_window}/{req.bb_std:.1f}σ + {sl_label}"
+            if req.strategy_type == "bollinger_mr"
+            else f"SMA {req.fast_window}/{req.slow_window} + {sl_label}"
         )
 
         html_path = save_baseline_plot(bt_base, OUTPUT_DIR / f"{symbol}_baseline.html")
@@ -254,6 +353,8 @@ def run_analysis(req: AnalyzeRequest) -> dict[str, Any]:
             output_md_path=OUTPUT_DIR / f"{symbol}_report.md",
             html_path=html_path,
             is_demo=req.demo,
+            strategy_type=req.strategy_type,
+            strategy_label=strategy_label,
         )
 
         response["experiment_a"] = {
@@ -265,6 +366,7 @@ def run_analysis(req: AnalyzeRequest) -> dict[str, Any]:
             "interpretations": _interpret_exp_b(exp_b_df),
         }
         response["experiment_c"] = {
+            "strategy_type": exp_c.strategy_type,
             "train_start": exp_c.train_start,
             "train_end": exp_c.train_end,
             "test_start": exp_c.test_start,
@@ -273,6 +375,9 @@ def run_analysis(req: AnalyzeRequest) -> dict[str, Any]:
             "test_rows": exp_c.test_rows,
             "best_fast": exp_c.best_fast,
             "best_slow": exp_c.best_slow,
+            "best_bb_window": exp_c.best_bb_window,
+            "best_bb_std": exp_c.best_bb_std,
+            "best_param_label": exp_c.best_param_label,
             "summary_rows": _df_to_records(exp_c.summary_df),
             "grid_top_rows": _df_to_records(exp_c.grid_results_df.head(10)),
             "interpretations": _interpret_exp_c(exp_c),

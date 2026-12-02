@@ -70,10 +70,15 @@ def _interpret_exp_a(exp_a_df: pd.DataFrame) -> list[str]:
 def _interpret_exp_b(exp_b_df: pd.DataFrame) -> list[str]:
     """生成实验 B（手续费摩擦）自动解读。"""
     notes: list[str] = []
-    high_freq = exp_b_df[exp_b_df["策略类型"].str.contains("5/10")]
-    low_freq = exp_b_df[exp_b_df["策略类型"].str.contains("20/60")]
+    if exp_b_df.empty or "策略类型" not in exp_b_df.columns:
+        return notes
 
-    if not high_freq.empty and not low_freq.empty:
+    labels = list(dict.fromkeys(exp_b_df["策略类型"].astype(str).tolist()))
+    if len(labels) >= 2:
+        high_label, low_label = labels[0], labels[1]
+        high_freq = exp_b_df[exp_b_df["策略类型"] == high_label]
+        low_freq = exp_b_df[exp_b_df["策略类型"] == low_label]
+
         hf_low_fee = high_freq.sort_values("commission").iloc[0]
         hf_high_fee = high_freq.sort_values("commission").iloc[-1]
         lf_low_fee = low_freq.sort_values("commission").iloc[0]
@@ -82,10 +87,10 @@ def _interpret_exp_b(exp_b_df: pd.DataFrame) -> list[str]:
         hf_drop = float(hf_low_fee["Return [%]"]) - float(hf_high_fee["Return [%]"])
         lf_drop = float(lf_low_fee["Return [%]"]) - float(lf_high_fee["Return [%]"])
         notes.append(
-            f"- **高频摩擦侵蚀更显著**：短均线 (5/10) 共交易 `{int(hf_low_fee['# Trades'])}` 次，手续费从 `{hf_low_fee['单边手续费']}` 升至 `{hf_high_fee['单边手续费']}` 时，净收益变化 `{ -hf_drop:+.2f}%`（从 `{hf_low_fee['Return [%]']:.2f}%` 降至 `{hf_high_fee['Return [%]']:.2f}%`）。"
+            f"- **高频摩擦侵蚀更显著**：`{high_label}` 共交易 `{int(hf_low_fee['# Trades'])}` 次，手续费从 `{hf_low_fee['单边手续费']}` 升至 `{hf_high_fee['单边手续费']}` 时，净收益变化 `{-hf_drop:+.2f}%`（从 `{hf_low_fee['Return [%]']:.2f}%` 降至 `{hf_high_fee['Return [%]']:.2f}%`）。"
         )
         notes.append(
-            f"- **低频成本钝化**：长均线 (20/60) 仅交易 `{int(lf_low_fee['# Trades'])}` 次，同幅手续费上升仅带来 `{-lf_drop:+.2f}%` 的收益变化（从 `{lf_low_fee['Return [%]']:.2f}%` 到 `{lf_high_fee['Return [%]']:.2f}%`）。"
+            f"- **低频成本钝化**：`{low_label}` 仅交易 `{int(lf_low_fee['# Trades'])}` 次，同幅手续费上升仅带来 `{-lf_drop:+.2f}%` 的收益变化（从 `{lf_low_fee['Return [%]']:.2f}%` 到 `{lf_high_fee['Return [%]']:.2f}%`）。"
         )
     return notes
 
@@ -93,23 +98,25 @@ def _interpret_exp_b(exp_b_df: pd.DataFrame) -> list[str]:
 def _interpret_exp_c(exp_c: ExperimentCResult) -> list[str]:
     """生成实验 C（样本内外防过拟合）自动解读。"""
     notes: list[str] = []
+    best_label = exp_c.best_param_label or f"{exp_c.best_fast}/{exp_c.best_slow}"
+    default_label = exp_c.default_param_label or "20/60"
     decay = exp_c.oos_best_return - exp_c.in_sample_best_return
     if exp_c.oos_best_return < exp_c.in_sample_best_return:
         notes.append(
-            f"- **样本外收益衰减**：训练集最优参数 `({exp_c.best_fast}/{exp_c.best_slow})` 在样本内收益达 `{exp_c.in_sample_best_return:.2f}%`，但锁死放到后 40% 测试集后收益为 `{exp_c.oos_best_return:.2f}%`（变化 `{decay:+.2f}%`），印证历史最优参数可能包含过拟合噪音。"
+            f"- **样本外收益衰减**：训练集最优参数 `({best_label})` 在样本内收益达 `{exp_c.in_sample_best_return:.2f}%`，但锁死放到后 40% 测试集后收益为 `{exp_c.oos_best_return:.2f}%`（变化 `{decay:+.2f}%`），印证历史最优参数可能包含过拟合噪音。"
         )
     else:
         notes.append(
-            f"- **样本外保持稳健**：训练集最优参数 `({exp_c.best_fast}/{exp_c.best_slow})` 在测试集收益为 `{exp_c.oos_best_return:.2f}%`（训练集 `{exp_c.in_sample_best_return:.2f}%`），未出现明显衰减。"
+            f"- **样本外保持稳健**：训练集最优参数 `({best_label})` 在测试集收益为 `{exp_c.oos_best_return:.2f}%`（训练集 `{exp_c.in_sample_best_return:.2f}%`），未出现明显衰减。"
         )
 
     if exp_c.oos_best_return > exp_c.oos_buy_hold_return:
         notes.append(
-            f"- **样本外 vs 躺平基准**：锁定最优参数在测试集跑赢了同期买入持有基准（`{exp_c.oos_best_return:.2f}%` vs `{exp_c.oos_buy_hold_return:.2f}%`）；同期默认 `20/60` 参数收益为 `{exp_c.oos_default_return:.2f}%`。"
+            f"- **样本外 vs 躺平基准**：锁定最优参数在测试集跑赢了同期买入持有基准（`{exp_c.oos_best_return:.2f}%` vs `{exp_c.oos_buy_hold_return:.2f}%`）；同期默认 `{default_label}` 参数收益为 `{exp_c.oos_default_return:.2f}%`。"
         )
     else:
         notes.append(
-            f"- **样本外 vs 躺平基准**：锁定最优参数在测试集收益（`{exp_c.oos_best_return:.2f}%`）未跑赢同期买入持有基准（`{exp_c.oos_buy_hold_return:.2f}%`）；同期默认 `20/60` 参数收益为 `{exp_c.oos_default_return:.2f}%`。"
+            f"- **样本外 vs 躺平基准**：锁定最优参数在测试集收益（`{exp_c.oos_best_return:.2f}%`）未跑赢同期买入持有基准（`{exp_c.oos_buy_hold_return:.2f}%`）；同期默认 `{default_label}` 参数收益为 `{exp_c.oos_default_return:.2f}%`。"
         )
     return notes
 
@@ -135,6 +142,8 @@ def generate_markdown_report(
     output_md_path: str | Path,
     html_path: str | Path,
     is_demo: bool = False,
+    strategy_type: str = "sma_cross",
+    strategy_label: str = "",
 ) -> Path:
     """汇总基准回测与三组对照实验，写入 Markdown 总结报告。"""
     path = Path(output_md_path)
@@ -160,30 +169,39 @@ def generate_markdown_report(
     )
 
     data_mode_note = "离线合成行情 (`--demo`)" if is_demo else f"`{source}`"
+    is_bb = strategy_type == "bollinger_mr"
+    baseline_title = strategy_label or ("布林带均值回归（20 日 / 2.0σ + 5% 硬止损）" if is_bb else "SMA 20/60 + 5% 硬止损")
+    exp_a_scope = "固定当前布林带参数" if is_bb else "固定当前均线参数"
+    best_param_desc = (
+        f"`bb_window={exp_c.best_bb_window}, bb_std={exp_c.best_bb_std}`"
+        if is_bb
+        else f"`fast_window={exp_c.best_fast}, slow_window={exp_c.best_slow}`（约束 `fast < slow`）"
+    )
 
     sections = [
         f"# {symbol} 单只宽基 ETF 分析与回测报告",
         "",
         f"- **数据源**: {data_mode_note}",
+        f"- **策略流派**: `{strategy_type}` ({baseline_title})",
         f"- **回测区间**: `{data.index.min().strftime('%Y-%m-%d')}` 至 `{data.index.max().strftime('%Y-%m-%d')}`（共 `{len(data)}` 个交易日）",
         f"- **初始资金**: `{cash:,.0f}` | **单边手续费**: `{commission * 100:.2f}%` | **成交机制**: 收盘出信号、次日开盘成交 (`trade_on_close=False`)",
         f"- **交互式图表**: `{Path(html_path).as_posix()}`",
         "",
-        "## 1. 基准回测（SMA 20/60 + 5% 硬止损）",
+        f"## 1. 基准回测（{baseline_title}）",
         "",
         df_to_markdown(baseline_table),
         "",
         "**自动解读：**",
         *_interpret_baseline(baseline_stats),
         "",
-        "## 2. 实验 A：止损敏感性对照（固定 SMA 20/60，单边手续费 0.10%）",
+        f"## 2. 实验 A：止损敏感性对照（{exp_a_scope}，单边手续费 {commission * 100:.2f}%）",
         "",
         df_to_markdown(exp_a_df),
         "",
         "**自动解读：**",
         *_interpret_exp_a(exp_a_df),
         "",
-        "## 3. 实验 B：交易成本与信号频率摩擦对照（含 5% 硬止损）",
+        "## 3. 实验 B：交易成本与信号频率摩擦对照",
         "",
         df_to_markdown(exp_b_df.drop(columns=["commission"], errors="ignore")),
         "",
@@ -194,7 +212,7 @@ def generate_markdown_report(
         "",
         f"- **训练集 (前 60%)**: `{exp_c.train_start}` ~ `{exp_c.train_end}`（`{exp_c.train_rows}` 条）",
         f"- **测试集 (后 40%)**: `{exp_c.test_start}` ~ `{exp_c.test_end}`（`{exp_c.test_rows}` 条）",
-        f"- **训练集网格最优参数**: `fast_window={exp_c.best_fast}, slow_window={exp_c.best_slow}`（约束 `fast < slow`，含 5% 硬止损）",
+        f"- **训练集网格最优参数**: {best_param_desc}",
         "",
         df_to_markdown(exp_c.summary_df),
         "",

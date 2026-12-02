@@ -273,3 +273,160 @@ def test_web_api_index_and_analyze_endpoint(tmp_path, monkeypatch) -> None:
     assert len(payload["experiment_c"]["summary_rows"]) == 4
     assert (tmp_path / "SPY_baseline.html").exists()
     assert (tmp_path / "SPY_report.md").exists()
+
+
+def test_akshare_fallback_to_tencent_hfq(monkeypatch) -> None:
+    """验证东方财富接口异常时，自动降级到腾讯后复权接口。"""
+    import akshare as ak
+    from src.data_loader import _fetch_from_akshare
+
+    sample = generate_demo_ohlcv(periods=20).reset_index()
+    sample.columns = ["date", "open", "high", "low", "close", "volume"]
+    captured: dict[str, object] = {}
+
+    def failing_em(**kwargs):
+        raise RuntimeError("Push2RateLimitError")
+
+    def fake_tx(symbol: str, start_date: str, end_date: str, adjust: str):
+        captured.update(
+            {"symbol": symbol, "start_date": start_date, "end_date": end_date, "adjust": adjust}
+        )
+        return sample
+
+    monkeypatch.setattr(ak, "fund_etf_hist_em", failing_em)
+    monkeypatch.setattr(ak, "stock_zh_a_hist_tx", fake_tx)
+
+    raw = _fetch_from_akshare(symbol="518880", start="2021-01-01")
+    cleaned = standardize_ohlcv(raw)
+    assert captured["symbol"] == "sh518880"
+    assert captured["adjust"] == "hfq"
+    assert len(cleaned) == 20
+
+
+def test_web_api_cached_showcase_endpoint(tmp_path, monkeypatch) -> None:
+    """验证 /api/cached 能读取本地缓存并按优先级返回展示摘要。"""
+    from fastapi.testclient import TestClient
+
+    data_dir = tmp_path / "data"
+    out_dir = tmp_path / "outputs"
+    data_dir.mkdir()
+    out_dir.mkdir()
+
+    demo_df = generate_demo_ohlcv(periods=150)
+    demo_df.to_csv(data_dir / "akshare_513100.csv", index_label="Date")
+    demo_df.to_csv(data_dir / "akshare_518880.csv", index_label="Date")
+
+    monkeypatch.setattr("src.web_api.DATA_DIR", data_dir)
+    monkeypatch.setattr("src.web_api.OUTPUT_DIR", out_dir)
+    client = TestClient(app)
+
+    res = client.get("/api/cached")
+    assert res.status_code == 200
+    items = res.json()["items"]
+    assert [it["symbol"] for it in items] == ["518880", "513100"]
+    assert items[0]["label"] == "黄金 ETF"
+    assert items[1]["label"] == "纳指 ETF"
+    assert items[0]["rows"] == 150
+
+
+def test_bollinger_mean_reversion_entry_take_profit_and_stop_loss() -> None:
+    """构造横盘后急跌反弹及持续暴跌行情，验证布林带下轨买入、中轨止盈与硬止损。"""
+    # 1) 横盘震荡 -> 跌破下轨 -> 反弹回中轨上方止盈 -> 后续继续横盘
+    flat = [100.0, 100.4, 99.6, 100.3, 99.7, 100.2, 99.8, 100.1, 99.9, 100.0, 100.2, 99.8]
+    rebound_closes = flat + [95.0, 95.5, 97.5, 101.0, 101.2, 101.0, 101.1]
+    dates_rb = pd.bdate_range("2024-01-01", periods=len(rebound_closes))
+    p_rb = np.array(rebound_closes, dtype=float)
+    df_rebound = pd.DataFrame(
+        {
+            "Open": p_rb,
+            "High": p_rb * 1.005,
+            "Low": p_rb * 0.995,
+            "Close": p_rb,
+            "Volume": np.full(len(p_rb), 1_000_000.0),
+        },
+        index=dates_rb,
+    )
+
+    _, stats_rb = run_strategy_backtest(
+        df_rebound,
+        strategy_type="bollinger_mr",
+        bb_window=10,
+        bb_std=1.5,
+        stop_loss=0.05,
+        commission=0.0,
+    )
+    trades_rb = stats_rb["_trades"]
+    assert len(trades_rb) == 1
+    assert trades_rb.iloc[0]["ReturnPct"] > 0
+    assert trades_rb.iloc[0]["ExitBar"] < len(df_rebound) - 1  # 反弹过中轨主动止盈
+
+    # 2) 横盘后跌破下轨买入，随后持续暴跌触发 5% 硬止损
+    crash_closes = flat + [95.0, 95.0, 88.0, 82.0, 76.0, 70.0]
+    dates_cr = pd.bdate_range("2024-01-01", periods=len(crash_closes))
+    p_cr = np.array(crash_closes, dtype=float)
+    df_crash = pd.DataFrame(
+        {
+            "Open": p_cr,
+            "High": p_cr * 1.005,
+            "Low": p_cr * 0.995,
+            "Close": p_cr,
+            "Volume": np.full(len(p_cr), 1_000_000.0),
+        },
+        index=dates_cr,
+    )
+
+    _, stats_sl = run_strategy_backtest(
+        df_crash,
+        strategy_type="bollinger_mr",
+        bb_window=10,
+        bb_std=1.5,
+        stop_loss=0.05,
+        commission=0.0,
+    )
+    _, stats_no_sl = run_strategy_backtest(
+        df_crash,
+        strategy_type="bollinger_mr",
+        bb_window=10,
+        bb_std=1.5,
+        stop_loss=None,
+        commission=0.0,
+    )
+
+    assert len(stats_sl["_trades"]) >= 1
+    assert stats_sl["_trades"].iloc[0]["ExitBar"] < stats_no_sl["_trades"].iloc[0]["ExitBar"]
+    assert float(stats_sl["Return [%]"]) > float(stats_no_sl["Return [%]"])
+
+
+def test_web_api_bollinger_mr_endpoint(tmp_path, monkeypatch) -> None:
+    """验证 /api/analyze 传入 strategy_type='bollinger_mr' 返回完整布林带结构。"""
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr("src.web_api.OUTPUT_DIR", tmp_path)
+    client = TestClient(app)
+
+    res = client.post(
+        "/api/analyze",
+        json={
+            "symbol": "SPY",
+            "demo": True,
+            "strategy_type": "bollinger_mr",
+            "bb_window": 20,
+            "bb_std": 2.0,
+            "stop_loss": 0.05,
+            "run_experiments": True,
+        },
+    )
+    assert res.status_code == 200
+    payload = res.json()
+    assert payload["meta"]["strategy_type"] == "bollinger_mr"
+    series = payload["baseline"]["series"]
+    assert "bb_upper" in series and "bb_mid" in series and "bb_lower" in series
+    assert len(series["bb_mid"]) == 1250
+    assert len(payload["experiment_a"]["rows"]) == 4
+    assert "布林参数" in payload["experiment_a"]["rows"][0]
+    assert len(payload["experiment_b"]["rows"]) == 6
+    assert "10/1.5σ" in payload["experiment_b"]["rows"][0]["策略类型"]
+    assert payload["experiment_c"]["strategy_type"] == "bollinger_mr"
+    assert payload["experiment_c"]["best_bb_window"] is not None
+    assert payload["experiment_c"]["best_bb_std"] is not None
+    assert len(payload["experiment_c"]["summary_rows"]) == 4

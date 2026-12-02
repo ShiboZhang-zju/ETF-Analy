@@ -29,6 +29,8 @@
         <div class="quick-chips" aria-label="常用标的快捷选择">
           <button type="button" class="chip active" data-symbol="SPY" data-source="yfinance">SPY (美股)</button>
           <button type="button" class="chip" data-symbol="QQQ" data-source="yfinance">QQQ (美股)</button>
+          <button type="button" class="chip" data-symbol="518880" data-source="akshare">518880 (黄金ETF)</button>
+          <button type="button" class="chip" data-symbol="513100" data-source="akshare">513100 (纳指ETF)</button>
           <button type="button" class="chip" data-symbol="510300" data-source="akshare">510300 (沪深300)</button>
           <button type="button" class="chip" data-symbol="510500" data-source="akshare">510500 (中证500)</button>
         </div>
@@ -88,21 +90,49 @@
       <section class="panel">
         <h2 class="panel-title">2. 策略与风控参数</h2>
 
-        <label class="slider-field">
-          <div class="slider-head">
-            <span>短期均线 (fast_window)</span>
-            <strong id="fast-val">20 日</strong>
-          </div>
-          <input id="fast_window" type="range" min="3" max="60" step="1" value="20" />
+        <label class="field">
+          <span>策略流派 (strategy_type)</span>
+          <select id="strategy_type">
+            <option value="sma_cross" selected>双均线趋势跟踪 (SMA Cross)</option>
+            <option value="bollinger_mr">布林带均值回归 (Bollinger MR)</option>
+          </select>
         </label>
 
-        <label class="slider-field">
-          <div class="slider-head">
-            <span>长期均线 (slow_window)</span>
-            <strong id="slow-val">60 日</strong>
-          </div>
-          <input id="slow_window" type="range" min="10" max="180" step="1" value="60" />
-        </label>
+        <div id="sma-params">
+          <label class="slider-field">
+            <div class="slider-head">
+              <span>短期均线 (fast_window)</span>
+              <strong id="fast-val">20 日</strong>
+            </div>
+            <input id="fast_window" type="range" min="3" max="60" step="1" value="20" />
+          </label>
+
+          <label class="slider-field">
+            <div class="slider-head">
+              <span>长期均线 (slow_window)</span>
+              <strong id="slow-val">60 日</strong>
+            </div>
+            <input id="slow_window" type="range" min="10" max="180" step="1" value="60" />
+          </label>
+        </div>
+
+        <div id="bb-params" class="hidden">
+          <label class="slider-field">
+            <div class="slider-head">
+              <span>布林带周期 (bb_window)</span>
+              <strong id="bb-window-val">20 日</strong>
+            </div>
+            <input id="bb_window" type="range" min="5" max="60" step="1" value="20" />
+          </label>
+
+          <label class="slider-field">
+            <div class="slider-head">
+              <span>标准差倍数 (bb_std)</span>
+              <strong id="bb-std-val">2.0σ</strong>
+            </div>
+            <input id="bb_std" type="range" min="1.0" max="3.0" step="0.1" value="2.0" />
+          </label>
+        </div>
 
         <label class="slider-field">
           <div class="slider-head">
@@ -145,6 +175,14 @@
         <span>正在运行回测与对照实验，请稍候...</span>
       </div>
 
+      <section id="cached-showcase" class="card hidden">
+        <div class="card-head">
+          <h3>实盘已缓存标的展示（akshare 后复权 · 默认 20/60 + 5% 止损）</h3>
+          <span class="badge-note">点击卡片一键切换为实盘数据</span>
+        </div>
+        <div id="cached-showcase-grid" class="showcase-grid"></div>
+      </section>
+
       <section class="kpi-grid" id="kpi-grid">
         <article class="kpi-card">
           <span class="kpi-label">策略总收益 <em title="回测期内账户净值总涨跌幅">?</em></span>
@@ -183,8 +221,8 @@
       <div id="tab-overview" class="tab-panel active">
         <div class="card">
           <div class="card-head">
-            <h3>价格走势、双均线与买卖点</h3>
-            <div class="legend">
+            <h3 id="price-chart-title">价格走势、双均线与买卖点</h3>
+            <div class="legend" id="price-chart-legend">
               <span><i class="dot dot-price"></i>收盘价</span>
               <span><i class="dot dot-fast"></i>短期均线</span>
               <span><i class="dot dot-slow"></i>长期均线</span>
@@ -199,7 +237,7 @@
           <div class="card-head">
             <h3>账户净值曲线：策略 vs 买入持有（Buy &amp; Hold）</h3>
             <div class="legend">
-              <span><i class="dot dot-equity"></i>双均线 + 止损策略</span>
+              <span><i class="dot dot-equity"></i><span id="equity-strategy-legend">双均线 + 止损策略</span></span>
               <span><i class="dot dot-bh"></i>买入躺平基准</span>
             </div>
           </div>
@@ -228,7 +266,7 @@
       <div id="tab-exp-b" class="tab-panel">
         <div class="card">
           <div class="card-head">
-            <h3>实验 B：短均线高频 (5/10) vs 长均线低频 (20/60) 手续费摩擦</h3>
+            <h3 id="exp-b-title">实验 B：短均线高频 (5/10) vs 长均线低频 (20/60) 手续费摩擦</h3>
             <span class="badge-note">单边费率 0.05% / 0.10% / 0.50%</span>
           </div>
           <div id="exp-b-bars" class="bar-chart-box"></div>
