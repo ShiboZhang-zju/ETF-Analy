@@ -1,4 +1,4 @@
-"""单只宽基 ETF 分析与回测沙盒 CLI 入口。"""
+"""单只宽基 ETF 分析与多 ETF 动量轮动沙盒 CLI 入口。"""
 
 from __future__ import annotations
 
@@ -21,26 +21,50 @@ from src.experiments import (
     run_experiment_c_oos,
     run_hybrid_baseline,
 )
-from src.report import generate_markdown_report, save_baseline_plot
+from src.report import (
+    generate_markdown_report,
+    generate_rotation_markdown_report,
+    save_baseline_plot,
+)
+from src.rotation import (
+    DEFAULT_ROTATION_SYMBOLS,
+    load_rotation_universe,
+    run_rotation_backtest,
+    run_rotation_experiment_1,
+    run_rotation_experiment_2,
+    run_rotation_experiment_3_oos,
+)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """解析命令行参数。"""
     parser = argparse.ArgumentParser(
-        description="单只宽基 ETF 分析与回测沙盒（双均线交叉 / 布林带均值回归 / 多策略组合 + 硬止损 + 3 组对照实验）"
+        description="ETF-Analy 量化分析沙盒（单 ETF 策略回测 & 多 ETF 双重动量轮动）"
     )
-    parser.add_argument("--symbol", default="SPY", help="ETF 代码，例如 SPY 或 510300（默认: SPY）")
+    parser.add_argument(
+        "--mode",
+        choices=["single", "rotation"],
+        default="single",
+        help="运行模式: single (单 ETF 回测) 或 rotation (多 ETF 动量轮动)（默认: single）",
+    )
+    parser.add_argument("--symbol", default="SPY", help="单 ETF 代码，例如 SPY 或 510300（默认: SPY）")
+    parser.add_argument(
+        "--symbols",
+        nargs="+",
+        default=DEFAULT_ROTATION_SYMBOLS,
+        help="多 ETF 轮动标的池，支持空格或逗号分隔（默认: 510300 518880 513100）",
+    )
     parser.add_argument(
         "--source",
-        choices=["yfinance", "akshare"],
+        choices=["auto", "yfinance", "akshare"],
         default="yfinance",
-        help="免费数据源: yfinance 或 akshare（默认: yfinance）",
+        help="数据源: yfinance / akshare / auto（单标的默认: yfinance）",
     )
     parser.add_argument(
         "--strategy",
         choices=["sma_cross", "bollinger_mr", "hybrid_portfolio"],
         default="sma_cross",
-        help="策略类型: sma_cross / bollinger_mr / hybrid_portfolio（默认: sma_cross）",
+        help="单 ETF 策略类型: sma_cross / bollinger_mr / hybrid_portfolio（默认: sma_cross）",
     )
     parser.add_argument("--period", default="5y", help="yfinance 拉取周期，如 1y/3y/5y（默认: 5y）")
     parser.add_argument("--start", default=None, help="开始日期 YYYY-MM-DD（可选）")
@@ -65,19 +89,152 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"多策略组合中双均线资金占比 0.0~1.0（默认: {DEFAULT_SMA_WEIGHT}）",
     )
     parser.add_argument("--stop-loss", type=float, default=DEFAULT_STOP_LOSS, help=f"硬止损比例，0 表示关闭（默认: {DEFAULT_STOP_LOSS}）")
+
+    # 轮动专用参数
+    parser.add_argument("--lookback", type=int, default=20, help="轮动动量回看窗口（默认: 20）")
+    parser.add_argument("--rebalance-days", type=int, default=20, help="轮动调仓周期（默认: 20）")
+    parser.add_argument("--no-cash-filter", action="store_true", help="关闭绝对动量现金避险过滤")
+    parser.add_argument("--switch-buffer", type=float, default=0.0, help="轮动换仓防抖阈值（默认: 0.0）")
+    parser.add_argument(
+        "--stop-loss-action",
+        choices=["hold_cash", "substitute_next"],
+        default="hold_cash",
+        help="轮动止损后行为: hold_cash (原地冷静) 或 substitute_next (次日立刻替补)（默认: hold_cash）",
+    )
+
     parser.add_argument("--data-dir", default="data", help="本地行情缓存目录（默认: data）")
     parser.add_argument("--output-dir", default="outputs", help="报告与图表输出目录（默认: outputs）")
     return parser.parse_args(argv)
 
 
+def _run_rotation_cli(args: argparse.Namespace) -> int:
+    """执行多 ETF 动量轮动 CLI 流程。"""
+    stop_loss = None if args.stop_loss <= 0 else args.stop_loss
+    symbols: list[str] = []
+    for item in args.symbols:
+        for part in item.split(","):
+            sym = part.strip()
+            if sym and sym not in symbols:
+                symbols.append(sym)
+
+    rot_source = "auto" if args.source == "yfinance" else args.source
+    price_map, meta_map = load_rotation_universe(
+        symbols=symbols,
+        source=rot_source,
+        period=args.period,
+        start=args.start,
+        end=args.end,
+        refresh=args.refresh,
+        data_dir=args.data_dir,
+        demo=args.demo,
+    )
+    use_cash_filter = not args.no_cash_filter
+
+    rot_res = run_rotation_backtest(
+        price_map=price_map,
+        symbols=symbols,
+        lookback=args.lookback,
+        rebalance_days=args.rebalance_days,
+        use_cash_filter=use_cash_filter,
+        switch_buffer=args.switch_buffer,
+        stop_loss=stop_loss,
+        stop_loss_action=args.stop_loss_action,
+        commission=args.commission,
+        cash=args.cash,
+    )
+    exp1 = run_rotation_experiment_1(
+        price_map=price_map,
+        symbols=symbols,
+        lookback=args.lookback,
+        rebalance_days=args.rebalance_days,
+        use_cash_filter=use_cash_filter,
+        switch_buffer=args.switch_buffer,
+        stop_loss=stop_loss,
+        commission=args.commission,
+        cash=args.cash,
+    )
+    exp2_df = run_rotation_experiment_2(
+        price_map=price_map,
+        symbols=symbols,
+        lookback=args.lookback,
+        use_cash_filter=use_cash_filter,
+        stop_loss=stop_loss,
+        stop_loss_action=args.stop_loss_action,
+        commission=args.commission,
+        cash=args.cash,
+    )
+    exp3 = run_rotation_experiment_3_oos(
+        price_map=price_map,
+        symbols=symbols,
+        use_cash_filter=use_cash_filter,
+        switch_buffer=args.switch_buffer,
+        stop_loss=stop_loss,
+        stop_loss_action=args.stop_loss_action,
+        commission=args.commission,
+        cash=args.cash,
+    )
+
+    output_dir = Path(args.output_dir)
+    md_path = generate_rotation_markdown_report(
+        symbols=symbols,
+        rotation_res=rot_res,
+        exp1_df=exp1["df"],
+        exp2_df=exp2_df,
+        exp3=exp3,
+        cash=args.cash,
+        commission=args.commission,
+        lookback=args.lookback,
+        rebalance_days=args.rebalance_days,
+        use_cash_filter=use_cash_filter,
+        switch_buffer=args.switch_buffer,
+        stop_loss=stop_loss,
+        stop_loss_action=args.stop_loss_action,
+        output_md_path=output_dir / "rotation_report.md",
+        is_demo=args.demo,
+    )
+
+    dates = rot_res["aligned_dates"]
+    m = rot_res["metrics"]
+    print(
+        f"[轮动数据] 标的池={','.join(symbols)} | 对齐共同交易日={len(dates)} "
+        f"({dates.min():%Y-%m-%d} ~ {dates.max():%Y-%m-%d})"
+    )
+    for sym, info in meta_map.items():
+        print(f"  - {sym}: source={info['source']}, cache={info['from_cache']}, raw_rows={info['raw_rows']}")
+    print(
+        f"[当前轮动] Return={m['Return [%]']:.2f}% | EW(1/N)={m['Buy & Hold (1/N) [%]']:.2f}% | "
+        f"MaxDD={m['Max. Drawdown [%]']:.2f}% | Sharpe={m['Sharpe Ratio']:.2f} | "
+        f"Trades={m['# Trades']} | StopLoss={m['止损触发次数']} | Cash={m['空仓占比 [%]']:.1f}%"
+    )
+    print("[实验 1] 无止损 vs 方案 A vs 方案 B vs 等权持有:")
+    for _, row in exp1["df"].iterrows():
+        print(
+            f"  - {row['方案']}: Return={row['Return [%]']:.2f}%, "
+            f"MaxDD={row['Max. Drawdown [%]']:.2f}%, Sharpe={row['Sharpe Ratio']:.2f}, "
+            f"Trades={int(row['# Trades'])}, StopLoss={int(row['止损触发次数'])}, Cash={row['空仓占比 [%]']:.1f}%"
+        )
+    print(f"[实验 2] 调仓周期与防抖测试完成（{len(exp2_df)} 组）")
+    print(
+        f"[实验 3] 训练集最优 (lb={exp3.best_lookback}, rb={exp3.best_rebalance_days}) "
+        f"IS={exp3.in_sample_best_return:.2f}% -> OOS={exp3.oos_best_return:.2f}% "
+        f"(OOS 默认20/20={exp3.oos_default_return:.2f}%, EW={exp3.oos_ew_return:.2f}%)"
+    )
+    print(f"[输出] 轮动 Markdown 报告: {md_path}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI 主流程。"""
     args = parse_args(argv)
+    if args.mode == "rotation":
+        return _run_rotation_cli(args)
+
+    single_source = "yfinance" if args.source == "auto" else args.source
     stop_loss = None if args.stop_loss <= 0 else args.stop_loss
 
     df, cache_path, from_cache = load_etf_data(
         symbol=args.symbol,
-        source=args.source,
+        source=single_source,
         period=args.period,
         start=args.start,
         end=args.end,
@@ -90,7 +247,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[数据] 已生成离线合成行情（--demo），共 {len(df)} 条 ({df.index.min():%Y-%m-%d} ~ {df.index.max():%Y-%m-%d})")
     else:
         cache_status = "命中本地缓存" if from_cache else "已拉取并缓存"
-        print(f"[数据] {args.symbol} ({args.source}) {cache_status}: {cache_path}，共 {len(df)} 条 ({df.index.min():%Y-%m-%d} ~ {df.index.max():%Y-%m-%d})")
+        print(f"[数据] {args.symbol} ({single_source}) {cache_status}: {cache_path}，共 {len(df)} 条 ({df.index.min():%Y-%m-%d} ~ {df.index.max():%Y-%m-%d})")
 
     hybrid_comp_df = None
     if args.strategy == "hybrid_portfolio":
@@ -175,7 +332,7 @@ def main(argv: list[str] | None = None) -> int:
     html_path = save_baseline_plot(bt_baseline, output_dir / f"{args.symbol}_baseline.html")
     md_path = generate_markdown_report(
         symbol=args.symbol,
-        source=args.source,
+        source=single_source,
         data=df,
         cash=args.cash,
         commission=args.commission,

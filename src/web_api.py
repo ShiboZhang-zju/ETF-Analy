@@ -33,8 +33,21 @@ from src.report import (
     _interpret_exp_a,
     _interpret_exp_b,
     _interpret_exp_c,
+    _interpret_rotation_exp1,
+    _interpret_rotation_exp2,
+    _interpret_rotation_exp3,
     generate_markdown_report,
+    generate_rotation_markdown_report,
     save_baseline_plot,
+)
+from src.rotation import (
+    DEFAULT_ROTATION_SYMBOLS,
+    StopLossAction,
+    load_rotation_universe,
+    run_rotation_backtest,
+    run_rotation_experiment_1,
+    run_rotation_experiment_2,
+    run_rotation_experiment_3_oos,
 )
 from src.strategies import StrategyType, compute_bollinger_bands, compute_sma
 
@@ -85,6 +98,26 @@ class AnalyzeRequest(BaseModel):
     sma_weight: float = Field(default=DEFAULT_SMA_WEIGHT, ge=0.0, le=1.0)
     stop_loss: Optional[float] = Field(default=DEFAULT_STOP_LOSS, ge=0, lt=1)
     run_experiments: bool = True
+
+
+class RotationRequest(BaseModel):
+    """多 ETF 双重动量轮动请求参数。"""
+
+    symbols: list[str] = Field(default_factory=lambda: list(DEFAULT_ROTATION_SYMBOLS), min_length=2)
+    source: Literal["auto", "yfinance", "akshare"] = "auto"
+    period: str = "5y"
+    start: Optional[str] = None
+    end: Optional[str] = None
+    refresh: bool = False
+    demo: bool = False
+    cash: float = Field(default=DEFAULT_CASH, gt=0)
+    commission: float = Field(default=DEFAULT_COMMISSION, ge=0, lt=0.1)
+    lookback: int = Field(default=20, ge=2, le=250)
+    rebalance_days: int = Field(default=20, ge=1, le=250)
+    use_cash_filter: bool = True
+    switch_buffer: float = Field(default=0.0, ge=0.0, le=0.5)
+    stop_loss: Optional[float] = Field(default=DEFAULT_STOP_LOSS, ge=0, lt=1)
+    stop_loss_action: StopLossAction = "hold_cash"
 
 
 def _clean_value(val: Any) -> Any:
@@ -507,3 +540,170 @@ def run_analysis(req: AnalyzeRequest) -> dict[str, Any]:
         }
 
     return response
+
+
+@app.post("/api/rotation")
+def run_rotation_analysis(req: RotationRequest) -> dict[str, Any]:
+    """执行多 ETF 双重动量轮动及实验 1/2/3，返回净值曲线、持仓时间轴与换仓流水。"""
+    clean_symbols: list[str] = []
+    for raw_sym in req.symbols:
+        for part in raw_sym.split(","):
+            sym = part.strip()
+            if sym and sym not in clean_symbols:
+                clean_symbols.append(sym)
+    if len(clean_symbols) < 2:
+        raise HTTPException(status_code=422, detail="多标的轮动至少需要 2 只不同的 ETF 代码。")
+
+    stop_loss = None if req.stop_loss is None or req.stop_loss == 0 else float(req.stop_loss)
+
+    try:
+        price_map, meta_map = load_rotation_universe(
+            symbols=clean_symbols,
+            source=req.source,
+            period=req.period,
+            start=req.start or None,
+            end=req.end or None,
+            refresh=req.refresh,
+            data_dir=DATA_DIR,
+            demo=req.demo,
+        )
+        rot_res = run_rotation_backtest(
+            price_map=price_map,
+            symbols=clean_symbols,
+            lookback=req.lookback,
+            rebalance_days=req.rebalance_days,
+            use_cash_filter=req.use_cash_filter,
+            switch_buffer=req.switch_buffer,
+            stop_loss=stop_loss,
+            stop_loss_action=req.stop_loss_action,
+            commission=req.commission,
+            cash=req.cash,
+        )
+        exp1 = run_rotation_experiment_1(
+            price_map=price_map,
+            symbols=clean_symbols,
+            lookback=req.lookback,
+            rebalance_days=req.rebalance_days,
+            use_cash_filter=req.use_cash_filter,
+            switch_buffer=req.switch_buffer,
+            stop_loss=stop_loss,
+            commission=req.commission,
+            cash=req.cash,
+        )
+        exp2_df = run_rotation_experiment_2(
+            price_map=price_map,
+            symbols=clean_symbols,
+            lookback=req.lookback,
+            use_cash_filter=req.use_cash_filter,
+            stop_loss=stop_loss,
+            stop_loss_action=req.stop_loss_action,
+            commission=req.commission,
+            cash=req.cash,
+        )
+        exp3 = run_rotation_experiment_3_oos(
+            price_map=price_map,
+            symbols=clean_symbols,
+            use_cash_filter=req.use_cash_filter,
+            switch_buffer=req.switch_buffer,
+            stop_loss=stop_loss,
+            stop_loss_action=req.stop_loss_action,
+            commission=req.commission,
+            cash=req.cash,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"轮动回测执行失败：{exc}",
+        ) from exc
+
+    md_path = generate_rotation_markdown_report(
+        symbols=clean_symbols,
+        rotation_res=rot_res,
+        exp1_df=exp1["df"],
+        exp2_df=exp2_df,
+        exp3=exp3,
+        cash=req.cash,
+        commission=req.commission,
+        lookback=req.lookback,
+        rebalance_days=req.rebalance_days,
+        use_cash_filter=req.use_cash_filter,
+        switch_buffer=req.switch_buffer,
+        stop_loss=stop_loss,
+        stop_loss_action=req.stop_loss_action,
+        output_md_path=OUTPUT_DIR / "rotation_report.md",
+        is_demo=req.demo,
+    )
+
+    dates = rot_res["aligned_dates"]
+    m = rot_res["metrics"]
+    return {
+        "meta": {
+            "symbols": clean_symbols,
+            "is_demo": req.demo,
+            "rows": len(dates),
+            "start_date": dates.min().strftime("%Y-%m-%d"),
+            "end_date": dates.max().strftime("%Y-%m-%d"),
+            "lookback": req.lookback,
+            "rebalance_days": req.rebalance_days,
+            "use_cash_filter": req.use_cash_filter,
+            "switch_buffer": req.switch_buffer,
+            "stop_loss": stop_loss,
+            "stop_loss_action": req.stop_loss_action,
+            "cash": req.cash,
+            "commission": req.commission,
+            "sources": meta_map,
+        },
+        "metrics": {
+            "return_pct": _clean_value(m["Return [%]"]),
+            "equal_weight_return_pct": _clean_value(m["Buy & Hold (1/N) [%]"]),
+            "max_drawdown_pct": _clean_value(m["Max. Drawdown [%]"]),
+            "sharpe_ratio": _clean_value(m["Sharpe Ratio"]),
+            "trades": int(m["# Trades"]),
+            "stop_loss_count": int(m["止损触发次数"]),
+            "cash_ratio_pct": _clean_value(m["空仓占比 [%]"]),
+            "total_commission": _clean_value(m["累计手续费 [$]"]),
+            "equity_final": _clean_value(m["Equity Final [$]"]),
+        },
+        "series": {
+            "dates": dates.strftime("%Y-%m-%d").tolist(),
+            "rotation_equity": [round(float(x), 2) for x in rot_res["equity"]],
+            "no_sl_equity": [round(float(x), 2) for x in exp1["no_sl_equity"]],
+            "scheme_a_equity": [round(float(x), 2) for x in exp1["scheme_a_equity"]],
+            "scheme_b_equity": [round(float(x), 2) for x in exp1["scheme_b_equity"]],
+            "equal_weight_equity": [round(float(x), 2) for x in rot_res["equal_weight_equity"]],
+            "asset_equities": {
+                sym: [round(float(x), 2) for x in eq]
+                for sym, eq in rot_res["single_equities"].items()
+            },
+            "holdings": rot_res["holdings"].tolist(),
+        },
+        "holding_segments": rot_res["holding_segments"],
+        "trades": rot_res["trades"],
+        "experiment_1": {
+            "rows": _df_to_records(exp1["df"]),
+            "interpretations": _interpret_rotation_exp1(exp1["df"]),
+        },
+        "experiment_2": {
+            "rows": _df_to_records(exp2_df),
+            "interpretations": _interpret_rotation_exp2(exp2_df),
+        },
+        "experiment_3": {
+            "train_start": exp3.train_start,
+            "train_end": exp3.train_end,
+            "test_start": exp3.test_start,
+            "test_end": exp3.test_end,
+            "train_rows": exp3.train_rows,
+            "test_rows": exp3.test_rows,
+            "best_lookback": exp3.best_lookback,
+            "best_rebalance_days": exp3.best_rebalance_days,
+            "summary_rows": _df_to_records(exp3.summary_df),
+            "grid_top_rows": _df_to_records(exp3.grid_results_df.head(10)),
+            "interpretations": _interpret_rotation_exp3(exp3),
+        },
+        "artifacts": {
+            "report_url": f"/outputs/{md_path.name}",
+            "markdown_report": md_path.read_text(encoding="utf-8"),
+        },
+    }

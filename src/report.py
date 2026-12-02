@@ -249,3 +249,135 @@ def generate_markdown_report(
 
     path.write_text("\n".join(sections), encoding="utf-8")
     return path
+
+
+def _interpret_rotation_exp1(exp1_df: pd.DataFrame) -> list[str]:
+    """生成轮动实验 1（止损与替补机制对比）自动解读。"""
+    if exp1_df.empty or len(exp1_df) < 4:
+        return []
+    no_sl = exp1_df.iloc[0]
+    sch_a = exp1_df.iloc[1]
+    sch_b = exp1_df.iloc[2]
+    ew = exp1_df.iloc[3]
+
+    notes = [
+        f"- **轮动 vs 等权基准**：无止损纯轮动收益为 `{no_sl['Return [%]']:.2f}%`（回撤 `{no_sl['Max. Drawdown [%]']:.2f}%`），同期等权持有基准收益为 `{ew['Return [%]']:.2f}%`（回撤 `{ew['Max. Drawdown [%]']:.2f}%`）。",
+        f"- **方案 A（原地冷静）vs 方案 B（立刻替补）**：方案 A 收益 `{sch_a['Return [%]']:.2f}%`、最大回撤 `{sch_a['Max. Drawdown [%]']:.2f}%`、空仓占比 `{sch_a['空仓占比 [%]']:.1f}%`（触发止损 `{int(sch_a['止损触发次数'])}` 次）；方案 B 收益 `{sch_b['Return [%]']:.2f}%`、最大回撤 `{sch_b['Max. Drawdown [%]']:.2f}%`、空仓占比 `{sch_b['空仓占比 [%]']:.1f}%`（触发止损 `{int(sch_b['止损触发次数'])}` 次）。",
+    ]
+    return notes
+
+
+def _interpret_rotation_exp2(exp2_df: pd.DataFrame) -> list[str]:
+    """生成轮动实验 2（调仓周期与防抖敏感性）自动解读。"""
+    if exp2_df.empty:
+        return []
+    best_row = exp2_df.loc[exp2_df["Return [%]"].idxmax()]
+    min_fee_row = exp2_df.loc[exp2_df["累计手续费 [$]"].idxmin()]
+    return [
+        f"- **收益最优组合**：`{best_row['调仓周期']}` + 防抖 `{best_row['防抖阈值']}` 获得最高收益 `{best_row['Return [%]']:.2f}%`（换仓 `{int(best_row['# Trades'])}` 次，手续费 `{best_row['累计手续费 [$]']:.2f}`）。",
+        f"- **最低交易摩擦**：`{min_fee_row['调仓周期']}` + 防抖 `{min_fee_row['防抖阈值']}` 累计手续费最低（`{min_fee_row['累计手续费 [$]']:.2f}`，换仓 `{int(min_fee_row['# Trades'])}` 次）。",
+    ]
+
+
+def _interpret_rotation_exp3(oos) -> list[str]:
+    """生成轮动实验 3（样本内外闭卷考）自动解读。"""
+    decay = oos.oos_best_return - oos.in_sample_best_return
+    notes = []
+    if oos.oos_best_return < oos.in_sample_best_return:
+        notes.append(
+            f"- **样本外表现变化**：训练集最优 `(lb={oos.best_lookback}, rb={oos.best_rebalance_days})` 在样本内收益 `{oos.in_sample_best_return:.2f}%`，样本外测试集收益 `{oos.oos_best_return:.2f}%`（变化 `{decay:+.2f}%`）。"
+        )
+    else:
+        notes.append(
+            f"- **样本外保持稳健**：训练集最优 `(lb={oos.best_lookback}, rb={oos.best_rebalance_days})` 在测试集收益达 `{oos.oos_best_return:.2f}%`（样本内 `{oos.in_sample_best_return:.2f}%`）。"
+        )
+    notes.append(
+        f"- **样本外对比基准**：锁定最优参数收益 `{oos.oos_best_return:.2f}%` vs 默认 `(20, 20)` `{oos.oos_default_return:.2f}%` vs 等权持有基准 `{oos.oos_ew_return:.2f}%`。"
+    )
+    return notes
+
+
+def generate_rotation_markdown_report(
+    symbols: list[str],
+    rotation_res: dict,
+    exp1_df: pd.DataFrame,
+    exp2_df: pd.DataFrame,
+    exp3,
+    cash: float,
+    commission: float,
+    lookback: int,
+    rebalance_days: int,
+    use_cash_filter: bool,
+    switch_buffer: float,
+    stop_loss: float | None,
+    stop_loss_action: str,
+    output_md_path: str | Path = "outputs/rotation_report.md",
+    is_demo: bool = False,
+) -> Path:
+    """生成多 ETF 双重动量轮动 Markdown 报告。"""
+    path = Path(output_md_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    dates = rotation_res["aligned_dates"]
+    m = rotation_res["metrics"]
+    sl_txt = "关闭" if stop_loss is None or stop_loss == 0 else f"{stop_loss * 100:.0f}%"
+    action_txt = "方案 A（原地冷静持现金）" if stop_loss_action == "hold_cash" else "方案 B（次日立刻替补）"
+
+    summary_table = pd.DataFrame(
+        [
+            {
+                "标的池": ", ".join(symbols),
+                "对齐区间": f"{dates.min():%Y-%m-%d} ~ {dates.max():%Y-%m-%d}",
+                "共同交易日": len(dates),
+                "Return [%]": m["Return [%]"],
+                "Buy & Hold (1/N) [%]": m["Buy & Hold (1/N) [%]"],
+                "Max. Drawdown [%]": m["Max. Drawdown [%]"],
+                "Sharpe Ratio": m["Sharpe Ratio"],
+                "# Trades": m["# Trades"],
+                "止损触发次数": m["止损触发次数"],
+                "空仓占比 [%]": m["空仓占比 [%]"],
+            }
+        ]
+    )
+
+    sections = [
+        "# 多 ETF 双重动量轮动分析报告",
+        "",
+        f"- **标的池**: `{', '.join(symbols)}`（{'离线演示数据' if is_demo else '实盘/本地缓存行情'}）",
+        f"- **对齐区间**: `{dates.min():%Y-%m-%d}` ~ `{dates.max():%Y-%m-%d}`（共 `{len(dates)}` 个共同交易日）",
+        f"- **参数配置**: `lookback={lookback}` | `rebalance_days={rebalance_days}` | `绝对动量避险={'开启' if use_cash_filter else '关闭'}` | `防抖={switch_buffer * 100:.1f}%` | `硬止损={sl_txt}` | `止损策略={action_txt}`",
+        f"- **资金与成本**: 初始资金 `{cash:,.0f}` | 单边手续费 `{commission * 100:.2f}%` | 严格 T 日收盘决策、T+1 日开盘成交",
+        "",
+        "## 1. 当前轮动策略绩效总览",
+        "",
+        df_to_markdown(summary_table),
+        "",
+        "## 2. 实验 1：无硬止损 vs 方案 A（原地冷静）vs 方案 B（立刻替补）vs 等权持有",
+        "",
+        df_to_markdown(exp1_df),
+        "",
+        "**自动解读：**",
+        *_interpret_rotation_exp1(exp1_df),
+        "",
+        "## 3. 实验 2：调仓周期与防抖阈值敏感性",
+        "",
+        df_to_markdown(exp2_df),
+        "",
+        "**自动解读：**",
+        *_interpret_rotation_exp2(exp2_df),
+        "",
+        "## 4. 实验 3：样本内外“闭卷考”防过拟合测试",
+        "",
+        f"- **训练集 (前 60%)**: `{exp3.train_start}` ~ `{exp3.train_end}`（`{exp3.train_rows}` 条）",
+        f"- **测试集 (后 40%)**: `{exp3.test_start}` ~ `{exp3.test_end}`（`{exp3.test_rows}` 条）",
+        f"- **训练集网格最优**: `lookback={exp3.best_lookback}, rebalance_days={exp3.best_rebalance_days}`",
+        "",
+        df_to_markdown(exp3.summary_df),
+        "",
+        "**自动解读：**",
+        *_interpret_rotation_exp3(exp3),
+        "",
+    ]
+
+    path.write_text("\n".join(sections), encoding="utf-8")
+    return path

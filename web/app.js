@@ -2,7 +2,41 @@ const $ = (id) => document.getElementById(id);
 
 const state = {
   lastPayload: null,
+  lastRotationPayload: null,
+  appMode: "single",
 };
+
+const ASSET_COLORS = {
+  "510300": "#60a5fa",
+  "518880": "#fbbf24",
+  "513100": "#c084fc",
+  "510500": "#34d399",
+  "511010": "#2dd4bf",
+  CASH: "#64748b",
+};
+const FALLBACK_PALETTE = ["#fb7185", "#a3e635", "#22d3ee", "#f472b6"];
+
+function getSymbolColor(sym, idx = 0) {
+  if (ASSET_COLORS[sym]) return ASSET_COLORS[sym];
+  return FALLBACK_PALETTE[idx % FALLBACK_PALETTE.length];
+}
+
+function positionTooltip(evt) {
+  const tooltip = $("chart-tooltip");
+  const tipW = tooltip.offsetWidth || 220;
+  const tipH = tooltip.offsetHeight || 90;
+  let left = evt.clientX + 14;
+  if (left + tipW > window.innerWidth - 10) {
+    left = Math.max(10, evt.clientX - tipW - 14);
+  }
+  let top = evt.clientY - 24;
+  if (top + tipH > window.innerHeight - 10) {
+    top = Math.max(10, window.innerHeight - tipH - 10);
+  }
+  top = Math.max(10, top);
+  tooltip.style.left = `${left}px`;
+  tooltip.style.top = `${top}px`;
+}
 
 function escapeHtml(text) {
   return String(text)
@@ -877,15 +911,45 @@ function initUI() {
     });
   });
 
-  document.querySelectorAll(".tab").forEach((tab) => {
+  document.querySelectorAll("#single-mode-root .tab").forEach((tab) => {
     tab.addEventListener("click", () => {
-      document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
-      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+      document.querySelectorAll("#single-mode-root .tab").forEach((t) => t.classList.remove("active"));
+      document.querySelectorAll("#single-mode-root .tab-panel").forEach((p) => p.classList.remove("active"));
       tab.classList.add("active");
       $(`tab-${tab.dataset.tab}`).classList.add("active");
     });
   });
 
+  document.querySelectorAll(".rot-tab").forEach((tab) => {
+    tab.addEventListener("click", () => {
+      document.querySelectorAll(".rot-tab").forEach((t) => t.classList.remove("active"));
+      document.querySelectorAll(".rot-tab-panel").forEach((p) => p.classList.remove("active"));
+      tab.classList.add("active");
+      $(`rot-tab-${tab.dataset.rotTab}`).classList.add("active");
+    });
+  });
+
+  document.querySelectorAll(".mode-tab").forEach((btn) => {
+    btn.addEventListener("click", () => switchAppMode(btn.dataset.appMode));
+  });
+
+  [
+    "rot_lookback",
+    "rot_rebalance_days",
+    "rot_switch_buffer",
+    "rot_stop_loss_pct",
+  ].forEach((id) => {
+    $(id).addEventListener("input", syncRotationSliderLabels);
+  });
+  syncRotationSliderLabels();
+
+  $("rot_demo").addEventListener("change", () => {
+    if (state.appMode === "rotation") {
+      syncDemoNotice($("rot_demo").checked);
+    }
+  });
+
+  $("run-rotation-btn").addEventListener("click", runRotationAnalysis);
   $("run-full-btn").addEventListener("click", () => runAnalysis(true));
   $("run-fast-btn").addEventListener("click", () => runAnalysis(false));
 
@@ -893,6 +957,362 @@ function initUI() {
   loadCachedShowcase();
   // 页面加载时自动用默认配置跑一次完整演示回测
   runAnalysis(true);
+}
+
+function syncRotationSliderLabels() {
+  $("rot-lb-val").textContent = `${$("rot_lookback").value} 日`;
+  $("rot-rb-val").textContent = `${$("rot_rebalance_days").value} 日`;
+  $("rot-buf-val").textContent = `${Number($("rot_switch_buffer").value).toFixed(1)}%`;
+  const sl = Number($("rot_stop_loss_pct").value);
+  $("rot-sl-val").textContent = sl === 0 ? "关闭 (0%)" : `${sl}%`;
+}
+
+function switchAppMode(mode) {
+  state.appMode = mode;
+  document.querySelectorAll(".mode-tab").forEach((b) => {
+    b.classList.toggle("active", b.dataset.appMode === mode);
+  });
+  const isRot = mode === "rotation";
+  $("single-mode-root").classList.toggle("hidden", isRot);
+  $("rotation-mode-root").classList.toggle("hidden", !isRot);
+
+  if (isRot) {
+    syncDemoNotice($("rot_demo").checked);
+    if (!state.lastRotationPayload) {
+      runRotationAnalysis();
+    } else {
+      const dl = $("download-report-btn");
+      if (state.lastRotationPayload.artifacts) {
+        dl.href = `${state.lastRotationPayload.artifacts.report_url}?t=${Date.now()}`;
+        dl.download = "rotation_report.md";
+        dl.classList.remove("hidden");
+      }
+    }
+  } else {
+    syncDemoNotice($("demo").checked);
+    if (state.lastPayload && state.lastPayload.artifacts) {
+      const dl = $("download-report-btn");
+      dl.href = `${state.lastPayload.artifacts.report_url}?t=${Date.now()}`;
+      dl.download = `${state.lastPayload.meta.symbol}_report.md`;
+      dl.classList.remove("hidden");
+    }
+  }
+}
+
+function showRotError(msg) {
+  const box = $("rot-form-error");
+  if (!msg) {
+    box.classList.add("hidden");
+    box.textContent = "";
+  } else {
+    box.textContent = msg;
+    box.classList.remove("hidden");
+  }
+}
+
+function collectRotationSymbols() {
+  const symbols = [];
+  document.querySelectorAll(".rot-sym-cb:checked").forEach((cb) => {
+    if (!symbols.includes(cb.value)) symbols.push(cb.value);
+  });
+  const extra = $("rot_extra_symbols").value.trim();
+  if (extra) {
+    extra.split(",").forEach((part) => {
+      const s = part.trim();
+      if (s && !symbols.includes(s)) symbols.push(s);
+    });
+  }
+  return symbols;
+}
+
+function renderHoldingTimeline(segments, totalRows, startDate, endDate, symbols) {
+  const box = $("rot-timeline-box");
+  const legendEl = $("rot-timeline-legend");
+  const summaryEl = $("rot-holding-summary");
+
+  if (!segments || !segments.length) {
+    box.innerHTML = `<p class="muted">暂无持仓时间轴数据</p>`;
+    legendEl.innerHTML = "";
+    summaryEl.innerHTML = "";
+    return;
+  }
+
+  const usedSymbols = [...symbols, "CASH"];
+  const colorMap = {};
+  usedSymbols.forEach((sym, i) => {
+    colorMap[sym] = getSymbolColor(sym, i);
+  });
+
+  legendEl.innerHTML = usedSymbols
+    .map(
+      (sym) =>
+        `<span><i class="dot" style="background:${colorMap[sym]};"></i>${escapeHtml(sym === "CASH" ? "CASH (空仓避险)" : sym)}</span>`
+    )
+    .join("");
+
+  const segHtml = segments
+    .map((seg, idx) => {
+      const widthPct = Math.max(0.4, (seg.days / totalRows) * 100);
+      const color = colorMap[seg.symbol] || getSymbolColor(seg.symbol, idx);
+      return `<div class="timeline-seg" data-seg-idx="${idx}" style="width:${widthPct.toFixed(3)}%;background:${color};"></div>`;
+    })
+    .join("");
+
+  box.innerHTML = `
+    <div class="timeline-strip">${segHtml}</div>
+    <div class="timeline-axis">
+      <span>${escapeHtml(startDate)}</span>
+      <span>共 ${totalRows} 个共同交易日（${segments.length} 个连续持仓区间）</span>
+      <span>${escapeHtml(endDate)}</span>
+    </div>
+  `;
+
+  const dayTotals = {};
+  segments.forEach((seg) => {
+    dayTotals[seg.symbol] = (dayTotals[seg.symbol] || 0) + seg.days;
+  });
+  summaryEl.innerHTML = Object.entries(dayTotals)
+    .sort((a, b) => b[1] - a[1])
+    .map(([sym, days]) => {
+      const pct = ((days / totalRows) * 100).toFixed(1);
+      return `<span class="improvement-badge"><i class="dot" style="background:${colorMap[sym] || "#94a3b8"};margin-right:6px;"></i>${escapeHtml(sym)}: ${days} 日 (${pct}%)</span>`;
+    })
+    .join("");
+
+  const tooltip = $("chart-tooltip");
+  box.querySelectorAll(".timeline-seg").forEach((el) => {
+    el.addEventListener("mousemove", (evt) => {
+      const seg = segments[Number(el.dataset.segIdx)];
+      if (!seg) return;
+      const retColor = seg.return_pct > 0 ? "#10b981" : seg.return_pct < 0 ? "#ef4444" : "#cbd5e1";
+      tooltip.innerHTML = `
+        <div><strong>持有标的: ${escapeHtml(seg.symbol)}</strong></div>
+        <div>区间: ${escapeHtml(seg.start_date)} ~ ${escapeHtml(seg.end_date)}</div>
+        <div>持有天数: ${seg.days} 个交易日</div>
+        <div style="color:${retColor};">区间净值变化: ${seg.return_pct >= 0 ? "+" : ""}${Number(seg.return_pct).toFixed(2)}%</div>
+      `;
+      tooltip.classList.remove("hidden");
+      positionTooltip(evt);
+    });
+    el.addEventListener("mouseleave", () => {
+      tooltip.classList.add("hidden");
+    });
+  });
+}
+
+function renderRotationAll(payload) {
+  state.lastRotationPayload = payload;
+  const { meta, metrics, series, holding_segments, trades, experiment_1, experiment_2, experiment_3, artifacts } = payload;
+
+  syncDemoNotice(meta.is_demo);
+  const pill = $("status-pill");
+  const modeTag = meta.is_demo ? "离线合成演示" : "本地缓存/实盘";
+  pill.textContent = `动量轮动 [${meta.symbols.join("/")}] · ${modeTag} · ${meta.start_date} ~ ${meta.end_date} (${meta.rows} 日)`;
+  pill.className = "pill pill-ok";
+
+  setMetricCard("rot-kpi-return", metrics.return_pct, "%", true);
+  setMetricCard("rot-kpi-ew", metrics.equal_weight_return_pct, "%", true);
+  setMetricCard("rot-kpi-dd", metrics.max_drawdown_pct, "%", true);
+  setMetricCard("rot-kpi-sharpe", metrics.sharpe_ratio, "", false);
+  $("rot-kpi-trades").textContent = String(metrics.trades);
+  $("rot-kpi-sl").textContent = `${metrics.stop_loss_count} 次 / ${formatNum(metrics.cash_ratio_pct, "%", 1)}`;
+
+  const assetLines = meta.symbols.map((sym, idx) => ({
+    symbol: sym,
+    values: series.asset_equities[sym],
+    color: getSymbolColor(sym, idx),
+    width: 1.25,
+  }));
+
+  $("rot-equity-legend").innerHTML = [
+    `<span><i class="dot dot-equity"></i>当前轮动策略</span>`,
+    `<span><i class="dot dot-bh"></i>等权持有 (1/N)</span>`,
+    ...assetLines.map(
+      (l) => `<span><i class="dot" style="background:${l.color};"></i>${escapeHtml(l.symbol)}</span>`
+    ),
+  ].join("");
+
+  renderLineChart("rot-equity-chart-box", {
+    dates: series.dates,
+    lines: [
+      { values: series.rotation_equity, color: "#38bdf8", width: 2.8 },
+      { values: series.equal_weight_equity, color: "#f59e0b", width: 1.7 },
+      ...assetLines,
+    ],
+    formatTooltip: (i) => {
+      const assetRows = assetLines
+        .map(
+          (l) =>
+            `<div style="color:${l.color};">${escapeHtml(l.symbol)}: ${formatNum(l.values[i], "", 0)}</div>`
+        )
+        .join("");
+      return `
+        <div><strong>${series.dates[i]}</strong>（持仓: <strong>${escapeHtml(series.holdings[i])}</strong>）</div>
+        <div style="color:#38bdf8;"><strong>轮动策略:</strong> ${formatNum(series.rotation_equity[i], "", 0)}</div>
+        <div style="color:#f59e0b;">等权基准: ${formatNum(series.equal_weight_equity[i], "", 0)}</div>
+        ${assetRows}
+      `;
+    },
+  });
+
+  renderHoldingTimeline(holding_segments, meta.rows, meta.start_date, meta.end_date, meta.symbols);
+
+  // 实验 1：无硬止损 vs 方案 A vs 方案 B vs 等权
+  if (experiment_1) {
+    renderComparisonBars(
+      "rot-exp1-bars",
+      experiment_1.rows.map((r, idx) => ({
+        label: idx === 0 ? "无硬止损" : idx === 1 ? "方案A(冷静)" : idx === 2 ? "方案B(替补)" : "等权1/N",
+        value: r["Return [%]"],
+        color: idx === 1 ? "#10b981" : idx === 2 ? "#38bdf8" : idx === 0 ? "#a78bfa" : "#f59e0b",
+      }))
+    );
+    renderTable("rot-exp1-table", experiment_1.rows);
+    renderNotes("rot-exp1-notes", experiment_1.interpretations);
+    renderLineChart("rot-exp1-lines", {
+      dates: series.dates,
+      lines: [
+        { values: series.scheme_b_equity, color: "#38bdf8", width: 2.2 },
+        { values: series.scheme_a_equity, color: "#10b981", width: 2.2 },
+        { values: series.no_sl_equity, color: "#a78bfa", width: 1.6 },
+        { values: series.equal_weight_equity, color: "#f59e0b", width: 1.5 },
+      ],
+      formatTooltip: (i) => `
+        <div><strong>${series.dates[i]}</strong></div>
+        <div style="color:#38bdf8;">方案 B (立刻替补): ${formatNum(series.scheme_b_equity[i], "", 0)}</div>
+        <div style="color:#10b981;">方案 A (原地冷静): ${formatNum(series.scheme_a_equity[i], "", 0)}</div>
+        <div style="color:#a78bfa;">纯轮动 (无止损): ${formatNum(series.no_sl_equity[i], "", 0)}</div>
+        <div style="color:#f59e0b;">等权持有 (1/N): ${formatNum(series.equal_weight_equity[i], "", 0)}</div>
+      `,
+    });
+  }
+
+  // 实验 2
+  if (experiment_2) {
+    renderComparisonBars(
+      "rot-exp2-bars",
+      experiment_2.rows.map((r) => ({
+        label: `${r["调仓周期"]} / ${r["防抖阈值"]}`,
+        value: r["Return [%]"],
+      }))
+    );
+    renderTable("rot-exp2-table", experiment_2.rows);
+    renderNotes("rot-exp2-notes", experiment_2.interpretations);
+  }
+
+  // 实验 3
+  if (experiment_3) {
+    $("rot-exp3-best-badge").textContent = `训练集最优: lb=${experiment_3.best_lookback}, rb=${experiment_3.best_rebalance_days}`;
+    $("rot-exp3-split").innerHTML = `
+      <div class="split-block split-train">
+        <strong>训练集 (前 60% In-Sample)</strong>
+        <div>${experiment_3.train_start} ~ ${experiment_3.train_end}（${experiment_3.train_rows} 日）</div>
+      </div>
+      <div class="split-block split-test">
+        <strong>测试集 (后 40% Out-of-Sample)</strong>
+        <div>${experiment_3.test_start} ~ ${experiment_3.test_end}（${experiment_3.test_rows} 日）</div>
+      </div>
+    `;
+    renderTable("rot-exp3-table", experiment_3.summary_rows);
+    renderNotes("rot-exp3-notes", experiment_3.interpretations);
+    renderTable("rot-exp3-grid-table", experiment_3.grid_top_rows);
+  }
+
+  // 换仓流水与报告
+  $("rot-trades-badge").textContent = `${trades.length} 笔`;
+  renderTable(
+    "rot-trades-table",
+    trades.map((t, idx) => ({
+      "序号": idx + 1,
+      "信号日": t.signal_date,
+      "成交日 (T+1开盘)": t.date,
+      "动作": t.action,
+      "调仓方向": `${t.from_symbol} -> ${t.to_symbol}`,
+      "触发原因": t.reason,
+      "卖出价": t.sell_price,
+      "买入价": t.buy_price,
+      "手续费": t.fee,
+      "调仓后净值": t.equity_after,
+    }))
+  );
+
+  if (artifacts) {
+    const dl = $("download-report-btn");
+    dl.href = `${artifacts.report_url}?t=${Date.now()}`;
+    dl.download = "rotation_report.md";
+    dl.classList.remove("hidden");
+    $("rot-markdown-preview").textContent = artifacts.markdown_report;
+  }
+}
+
+async function runRotationAnalysis() {
+  showRotError("");
+  const symbols = collectRotationSymbols();
+  if (symbols.length < 2) {
+    showRotError("请至少勾选或输入 2 只不同的 ETF 标的。");
+    return;
+  }
+  const rawCash = $("rot_cash").value.trim();
+  const cashNum = rawCash === "" ? NaN : Number(rawCash);
+  if (Number.isNaN(cashNum) || cashNum < 1000) {
+    showRotError("初始资金必须为不小于 1000 的数字。");
+    return;
+  }
+
+  const slPct = Number($("rot_stop_loss_pct").value);
+  const reqBody = {
+    symbols,
+    source: "auto",
+    demo: $("rot_demo").checked,
+    cash: cashNum,
+    commission: Number($("rot_commission").value),
+    lookback: Number($("rot_lookback").value),
+    rebalance_days: Number($("rot_rebalance_days").value),
+    use_cash_filter: $("rot_use_cash_filter").checked,
+    switch_buffer: Number($("rot_switch_buffer").value) / 100.0,
+    stop_loss: slPct === 0 ? null : slPct / 100.0,
+    stop_loss_action: $("rot_stop_loss_action").value,
+  };
+
+  $("rot-loading-bar").classList.remove("hidden");
+  $("run-rotation-btn").disabled = true;
+
+  try {
+    const res = await fetch("/api/rotation", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(reqBody),
+    });
+    const rawText = await res.text();
+    let data = null;
+    if (rawText) {
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        data = null;
+      }
+    }
+    if (!res.ok) {
+      const detail =
+        data && data.detail
+          ? typeof data.detail === "string"
+            ? data.detail
+            : JSON.stringify(data.detail)
+          : rawText.slice(0, 200).trim();
+      throw new Error(detail ? `请求失败 (${res.status}): ${detail}` : `请求失败 (${res.status})`);
+    }
+    if (!data) {
+      throw new Error(`服务器返回了非 JSON 响应 (${res.status})`);
+    }
+    renderRotationAll(data);
+  } catch (err) {
+    showRotError(err.message);
+    $("status-pill").textContent = "轮动执行失败 · 请检查数据源或勾选离线演示模式";
+    $("status-pill").className = "pill pill-warn";
+  } finally {
+    $("rot-loading-bar").classList.add("hidden");
+    $("run-rotation-btn").disabled = false;
+  }
 }
 
 document.addEventListener("DOMContentLoaded", initUI);

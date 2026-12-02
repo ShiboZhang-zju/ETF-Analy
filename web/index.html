@@ -16,13 +16,17 @@
       </div>
     </div>
     <div class="topbar-meta">
+      <div class="mode-switch" role="tablist" aria-label="系统模式切换">
+        <button type="button" class="mode-tab active" data-app-mode="single">单 ETF 策略沙盒</button>
+        <button type="button" class="mode-tab" data-app-mode="rotation">多 ETF 动量轮动</button>
+      </div>
       <span id="demo-pill" class="pill pill-warn">当前使用离线合成数据</span>
       <span id="status-pill" class="pill pill-neutral">就绪 · 次日开盘成交（无未来函数）</span>
       <a id="download-report-btn" class="btn btn-ghost hidden" href="#" download>下载 Markdown 报告</a>
     </div>
   </header>
 
-  <main class="layout">
+  <main id="single-mode-root" class="layout">
     <aside class="sidebar">
       <section class="panel">
         <h2 class="panel-title">1. 标的与数据源</h2>
@@ -334,6 +338,233 @@
         <div class="card">
           <h3>Markdown 总结报告预览</h3>
           <pre id="markdown-preview" class="markdown-pre">尚未生成报告。</pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <main id="rotation-mode-root" class="layout hidden">
+    <aside class="sidebar">
+      <section class="panel">
+        <h2 class="panel-title">1. 轮动标的池与成本</h2>
+        <div class="rot-pool-list">
+          <label class="toggle-row"><input type="checkbox" class="rot-sym-cb" value="510300" checked /> <span>510300（沪深300 ETF）</span></label>
+          <label class="toggle-row"><input type="checkbox" class="rot-sym-cb" value="518880" checked /> <span>518880（黄金 ETF）</span></label>
+          <label class="toggle-row"><input type="checkbox" class="rot-sym-cb" value="513100" checked /> <span>513100（纳指 ETF）</span></label>
+          <label class="toggle-row"><input type="checkbox" class="rot-sym-cb" value="510500" /> <span>510500（中证500 ETF）</span></label>
+          <label class="toggle-row"><input type="checkbox" class="rot-sym-cb" value="511010" /> <span>511010（国债 ETF）</span></label>
+        </div>
+
+        <label class="field" style="margin-top:10px;">
+          <span>补充自定义代码 (逗号分隔，可选)</span>
+          <input id="rot_extra_symbols" type="text" placeholder="如 512880 或 SPY,QQQ" />
+        </label>
+
+        <div class="form-row two-col">
+          <label class="field">
+            <span>初始资金</span>
+            <input id="rot_cash" type="number" min="1000" step="10000" value="100000" />
+          </label>
+          <label class="field">
+            <span>单边手续费</span>
+            <select id="rot_commission">
+              <option value="0.0005">0.05%</option>
+              <option value="0.001" selected>0.10% (默认)</option>
+              <option value="0.003">0.30%</option>
+              <option value="0.005">0.50%</option>
+            </select>
+          </label>
+        </div>
+
+        <label class="toggle-row">
+          <input id="rot_demo" type="checkbox" />
+          <span>离线合成演示模式 (<code>--demo</code>，不依赖本地缓存)</span>
+        </label>
+      </section>
+
+      <section class="panel">
+        <h2 class="panel-title">2. 双重动量与内层止损</h2>
+
+        <label class="slider-field">
+          <div class="slider-head">
+            <span>动量回看窗口 (lookback)</span>
+            <strong id="rot-lb-val">20 日</strong>
+          </div>
+          <input id="rot_lookback" type="range" min="5" max="60" step="1" value="20" />
+        </label>
+
+        <label class="slider-field">
+          <div class="slider-head">
+            <span>定期调仓周期 (rebalance_days)</span>
+            <strong id="rot-rb-val">20 日</strong>
+          </div>
+          <input id="rot_rebalance_days" type="range" min="5" max="60" step="1" value="20" />
+        </label>
+
+        <label class="slider-field">
+          <div class="slider-head">
+            <span>换仓防抖阈值 (switch_buffer)</span>
+            <strong id="rot-buf-val">0.0%</strong>
+          </div>
+          <input id="rot_switch_buffer" type="range" min="0" max="5" step="0.5" value="0" />
+        </label>
+
+        <label class="slider-field">
+          <div class="slider-head">
+            <span>内层硬止损 (stop_loss)</span>
+            <strong id="rot-sl-val">5%</strong>
+          </div>
+          <input id="rot_stop_loss_pct" type="range" min="0" max="15" step="1" value="5" />
+        </label>
+
+        <label class="field">
+          <span>止损后处理方案 (stop_loss_action)</span>
+          <select id="rot_stop_loss_action">
+            <option value="hold_cash" selected>方案 A：止损后原地冷静持现金</option>
+            <option value="substitute_next">方案 B：止损后次日立刻替补第 2 名</option>
+          </select>
+        </label>
+
+        <label class="toggle-row">
+          <input id="rot_use_cash_filter" type="checkbox" checked />
+          <span>开启绝对动量避险（得分 &le; 0 时转入 CASH）</span>
+        </label>
+
+        <div id="rot-form-error" class="alert alert-error hidden"></div>
+
+        <div class="actions">
+          <button id="run-rotation-btn" type="button" class="btn btn-primary">
+            运行多标的动量轮动与 3 组实验
+          </button>
+        </div>
+      </section>
+    </aside>
+
+    <section class="workspace">
+      <div id="rot-loading-bar" class="loading-bar hidden">
+        <div class="spinner"></div>
+        <span>正在运行多标的轮动引擎与三组对照实验，请稍候...</span>
+      </div>
+
+      <section class="kpi-grid">
+        <article class="kpi-card">
+          <span class="kpi-label">轮动策略总收益 <em title="T+1开盘换仓后的轮动净值总收益">?</em></span>
+          <strong class="kpi-value" id="rot-kpi-return">-</strong>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">等权持有基准 (1/N) <em title="对齐起点后各标的等权买完躺平收益">?</em></span>
+          <strong class="kpi-value" id="rot-kpi-ew">-</strong>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">最大回撤 <em title="轮动净值最大历史回撤幅度">?</em></span>
+          <strong class="kpi-value" id="rot-kpi-dd">-</strong>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">夏普比率 <em title="按日收益率年化的夏普比率（无风险利率=0）">?</em></span>
+          <strong class="kpi-value" id="rot-kpi-sharpe">-</strong>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">换仓次数 <em title="非原地持有导致的实际买卖调仓次数">?</em></span>
+          <strong class="kpi-value" id="rot-kpi-trades">-</strong>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">止损次数 / 空仓占比 <em title="内层硬止损触发次数与持有CASH天数占比">?</em></span>
+          <strong class="kpi-value" id="rot-kpi-sl">-</strong>
+        </article>
+      </section>
+
+      <nav class="tabs" id="rot-tabs" role="tablist">
+        <button class="rot-tab tab active" data-rot-tab="overview">净值走势与持仓时间轴</button>
+        <button class="rot-tab tab" data-rot-tab="exp1">实验 1：止损与替补对比</button>
+        <button class="rot-tab tab" data-rot-tab="exp2">实验 2：调仓周期与防抖</button>
+        <button class="rot-tab tab" data-rot-tab="exp3">实验 3：样本内外闭卷考</button>
+        <button class="rot-tab tab" data-rot-tab="trades">换仓流水与报告</button>
+      </nav>
+
+      <div id="rot-tab-overview" class="rot-tab-panel tab-panel active">
+        <div class="card">
+          <div class="card-head">
+            <h3>多标的轮动净值 vs 等权基准 vs 单只 ETF</h3>
+            <div id="rot-equity-legend" class="legend"></div>
+          </div>
+          <div class="chart-box" id="rot-equity-chart-box"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>每日持仓时间轴（轮动切换与现金避险区间）</h3>
+            <div id="rot-timeline-legend" class="legend"></div>
+          </div>
+          <div id="rot-timeline-box" class="timeline-bar-wrap"></div>
+          <div id="rot-holding-summary" class="improvement-badges" style="margin-top:10px;"></div>
+        </div>
+      </div>
+
+      <div id="rot-tab-exp1" class="rot-tab-panel tab-panel">
+        <div class="card">
+          <div class="card-head">
+            <h3>实验 1：无硬止损 vs 方案 A（原地冷静）vs 方案 B（立刻替补）vs 等权持有</h3>
+            <span class="badge-note">核心风控对比</span>
+          </div>
+          <div id="rot-exp1-bars" class="bar-chart-box"></div>
+          <div id="rot-exp1-table" class="table-wrap"></div>
+          <h4>自动解读</h4>
+          <ul id="rot-exp1-notes" class="notes-list"></ul>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h3>方案 A vs 方案 B vs 无止损净值路径对比</h3>
+            <div class="legend">
+              <span><i class="dot dot-equity"></i>方案 B（立刻替补）</span>
+              <span><i class="dot dot-buy"></i>方案 A（原地冷静）</span>
+              <span><i class="dot dot-slow"></i>纯轮动（无止损）</span>
+              <span><i class="dot dot-bh"></i>等权持有 (1/N)</span>
+            </div>
+          </div>
+          <div class="chart-box" id="rot-exp1-lines"></div>
+        </div>
+      </div>
+
+      <div id="rot-tab-exp2" class="rot-tab-panel tab-panel">
+        <div class="card">
+          <div class="card-head">
+            <h3>实验 2：调仓周期（5日周频 vs 20日月频）与防抖阈值（0% vs 2%）</h3>
+            <span class="badge-note">换手与摩擦测试</span>
+          </div>
+          <div id="rot-exp2-bars" class="bar-chart-box"></div>
+          <div id="rot-exp2-table" class="table-wrap"></div>
+          <h4>自动解读</h4>
+          <ul id="rot-exp2-notes" class="notes-list"></ul>
+        </div>
+      </div>
+
+      <div id="rot-tab-exp3" class="rot-tab-panel tab-panel">
+        <div class="card">
+          <div class="card-head">
+            <h3>实验 3：样本内外“闭卷考”防过拟合测试</h3>
+            <span id="rot-exp3-best-badge" class="badge-note">-</span>
+          </div>
+          <div id="rot-exp3-split" class="split-timeline"></div>
+          <div id="rot-exp3-table" class="table-wrap"></div>
+          <h4>自动解读</h4>
+          <ul id="rot-exp3-notes" class="notes-list"></ul>
+          <h4>训练集网格寻优 Top 10 参数组合</h4>
+          <div id="rot-exp3-grid-table" class="table-wrap"></div>
+        </div>
+      </div>
+
+      <div id="rot-tab-trades" class="rot-tab-panel tab-panel">
+        <div class="card">
+          <div class="card-head">
+            <h3>逐次换仓与止损流水</h3>
+            <span id="rot-trades-badge" class="badge-note">0 笔</span>
+          </div>
+          <div id="rot-trades-table" class="table-wrap"></div>
+        </div>
+
+        <div class="card">
+          <h3>轮动 Markdown 总结报告预览</h3>
+          <pre id="rot-markdown-preview" class="markdown-pre">尚未运行轮动回测。</pre>
         </div>
       </div>
     </section>
