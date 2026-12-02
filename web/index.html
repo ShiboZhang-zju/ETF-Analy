@@ -95,8 +95,19 @@
           <select id="strategy_type">
             <option value="sma_cross" selected>双均线趋势跟踪 (SMA Cross)</option>
             <option value="bollinger_mr">布林带均值回归 (Bollinger MR)</option>
+            <option value="hybrid_portfolio">多策略组合 (双均线 + 布林带)</option>
           </select>
         </label>
+
+        <div id="hybrid-params" class="hidden">
+          <label class="slider-field">
+            <div class="slider-head">
+              <span>资金分配权重 (sma_weight)</span>
+              <strong id="sma-weight-val">双均线 50% + 布林带 50%</strong>
+            </div>
+            <input id="sma_weight_pct" type="range" min="0" max="100" step="10" value="50" />
+          </label>
+        </div>
 
         <div id="sma-params">
           <label class="slider-field">
@@ -219,6 +230,14 @@
       </nav>
 
       <div id="tab-overview" class="tab-panel active">
+        <div id="hybrid-comparison-card" class="card hidden">
+          <div class="card-head">
+            <h3>单策略 vs 组合策略效果对比表</h3>
+            <div id="hybrid-improvements" class="improvement-badges"></div>
+          </div>
+          <div id="hybrid-comparison-table" class="table-wrap"></div>
+        </div>
+
         <div class="card">
           <div class="card-head">
             <h3 id="price-chart-title">价格走势、双均线与买卖点</h3>
@@ -235,8 +254,8 @@
 
         <div class="card">
           <div class="card-head">
-            <h3>账户净值曲线：策略 vs 买入持有（Buy &amp; Hold）</h3>
-            <div class="legend">
+            <h3 id="equity-chart-title">账户净值曲线：策略 vs 买入持有（Buy &amp; Hold）</h3>
+            <div class="legend" id="equity-chart-legend">
               <span><i class="dot dot-equity"></i><span id="equity-strategy-legend">双均线 + 止损策略</span></span>
               <span><i class="dot dot-bh"></i>买入躺平基准</span>
             </div>
@@ -286,8 +305,10 @@
           <div id="exp-c-table" class="table-wrap"></div>
           <h4>自动解读</h4>
           <ul id="exp-c-notes" class="notes-list"></ul>
-          <h4>训练集网格寻优 Top 10 参数组合</h4>
-          <div id="exp-c-grid-table" class="table-wrap"></div>
+          <div id="exp-c-grid-section">
+            <h4>训练集网格寻优 Top 10 参数组合</h4>
+            <div id="exp-c-grid-table" class="table-wrap"></div>
+          </div>
         </div>
       </div>
 

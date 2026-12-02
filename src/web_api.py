@@ -20,11 +20,13 @@ from src.experiments import (
     DEFAULT_COMMISSION,
     DEFAULT_FAST,
     DEFAULT_SLOW,
+    DEFAULT_SMA_WEIGHT,
     DEFAULT_STOP_LOSS,
     run_baseline,
     run_experiment_a_stop_loss,
     run_experiment_b_commission,
     run_experiment_c_oos,
+    run_hybrid_baseline,
 )
 from src.report import (
     _interpret_baseline,
@@ -80,6 +82,7 @@ class AnalyzeRequest(BaseModel):
     slow_window: int = Field(default=DEFAULT_SLOW, ge=2, le=500)
     bb_window: int = Field(default=DEFAULT_BB_WINDOW, ge=5, le=250)
     bb_std: float = Field(default=DEFAULT_BB_STD, gt=0.1, le=5.0)
+    sma_weight: float = Field(default=DEFAULT_SMA_WEIGHT, ge=0.0, le=1.0)
     stop_loss: Optional[float] = Field(default=DEFAULT_STOP_LOSS, ge=0, lt=1)
     run_experiments: bool = True
 
@@ -113,17 +116,18 @@ def _serialize_trades(trades_df: pd.DataFrame) -> list[dict[str, Any]]:
         return []
     result: list[dict[str, Any]] = []
     for _, row in trades_df.iterrows():
-        result.append(
-            {
-                "entry_time": _clean_value(row["EntryTime"]),
-                "exit_time": _clean_value(row["ExitTime"]),
-                "entry_price": round(float(row["EntryPrice"]), 4),
-                "exit_price": round(float(row["ExitPrice"]), 4),
-                "size": int(row["Size"]),
-                "pnl": round(float(row["PnL"]), 2),
-                "return_pct": round(float(row["ReturnPct"]) * 100.0, 2),
-            }
-        )
+        item: dict[str, Any] = {
+            "entry_time": _clean_value(row["EntryTime"]),
+            "exit_time": _clean_value(row["ExitTime"]),
+            "entry_price": round(float(row["EntryPrice"]), 4),
+            "exit_price": round(float(row["ExitPrice"]), 4),
+            "size": int(row["Size"]),
+            "pnl": round(float(row["PnL"]), 2),
+            "return_pct": round(float(row["ReturnPct"]) * 100.0, 2),
+        }
+        if "Strategy" in trades_df.columns:
+            item["strategy"] = str(row["Strategy"])
+        result.append(item)
     return result
 
 
@@ -202,7 +206,7 @@ def list_cached_etfs() -> dict[str, Any]:
 def run_analysis(req: AnalyzeRequest) -> dict[str, Any]:
     """执行基准回测及（可选）三组对照实验，返回结构化 JSON 结果。"""
     symbol = req.symbol.strip().upper() if req.source == "yfinance" else req.symbol.strip()
-    if req.strategy_type == "sma_cross" and req.fast_window >= req.slow_window:
+    if req.strategy_type in {"sma_cross", "hybrid_portfolio"} and req.fast_window >= req.slow_window:
         raise HTTPException(
             status_code=422,
             detail=f"短期均线 ({req.fast_window}) 必须严格小于长期均线 ({req.slow_window})。",
@@ -227,58 +231,151 @@ def run_analysis(req: AnalyzeRequest) -> dict[str, Any]:
             detail=f"行情数据加载失败：{exc}。如遇外网限流或无法访问，可勾选“离线演示模式 (--demo)”体验完整功能。",
         ) from exc
 
-    min_bars = req.bb_window if req.strategy_type == "bollinger_mr" else req.slow_window
+    if req.strategy_type == "hybrid_portfolio":
+        min_bars = max(req.slow_window, req.bb_window)
+    elif req.strategy_type == "bollinger_mr":
+        min_bars = req.bb_window
+    else:
+        min_bars = req.slow_window
+
     if len(df) <= min_bars + 2:
         raise HTTPException(
             status_code=422,
             detail=f"当前区间仅有 {len(df)} 条交易日，不足以计算周期窗口 ({min_bars})。",
         )
 
-    bt_base, base_stats = run_baseline(
-        data=df,
-        cash=req.cash,
-        commission=req.commission,
-        fast_window=req.fast_window,
-        slow_window=req.slow_window,
-        stop_loss=stop_loss,
-        strategy_type=req.strategy_type,
-        bb_window=req.bb_window,
-        bb_std=req.bb_std,
-    )
+    hybrid_comp_df: pd.DataFrame | None = None
+    hybrid_improvements: dict[str, Any] | None = None
 
-    equity_curve = base_stats["_equity_curve"]
-    first_close = float(df["Close"].iloc[0])
-    buy_hold_equity = [round(float(req.cash * (c / first_close)), 2) for c in df["Close"]]
+    if req.strategy_type == "hybrid_portfolio":
+        hybrid_res, hybrid_comp_df = run_hybrid_baseline(
+            data=df,
+            cash=req.cash,
+            commission=req.commission,
+            sma_weight=req.sma_weight,
+            fast_window=req.fast_window,
+            slow_window=req.slow_window,
+            bb_window=req.bb_window,
+            bb_std=req.bb_std,
+            stop_loss=stop_loss,
+        )
+        bt_base = hybrid_res["dominant_bt"]
+        warmup = int(hybrid_res["warmup"])
+        aligned_df = hybrid_res["aligned_data"]
 
-    series_payload: dict[str, Any] = {
-        "dates": df.index.strftime("%Y-%m-%d").tolist(),
-        "close": [round(float(x), 4) for x in df["Close"]],
-        "equity": [round(float(x), 2) for x in equity_curve["Equity"]],
-        "buy_hold_equity": buy_hold_equity,
-    }
-    if req.strategy_type == "bollinger_mr":
+        fast_series = compute_sma(df["Close"], req.fast_window).iloc[warmup:]
+        slow_series = compute_sma(df["Close"], req.slow_window).iloc[warmup:]
         bb_upper, bb_mid, bb_lower = compute_bollinger_bands(
             df["Close"], window=req.bb_window, num_std=req.bb_std
         )
-        series_payload["bb_upper"] = [_clean_value(x) for x in bb_upper]
-        series_payload["bb_mid"] = [_clean_value(x) for x in bb_mid]
-        series_payload["bb_lower"] = [_clean_value(x) for x in bb_lower]
-    else:
-        fast_series = compute_sma(df["Close"], req.fast_window)
-        slow_series = compute_sma(df["Close"], req.slow_window)
-        series_payload["fast_sma"] = [_clean_value(x) for x in fast_series]
-        series_payload["slow_sma"] = [_clean_value(x) for x in slow_series]
+        bb_upper = bb_upper.iloc[warmup:]
+        bb_mid = bb_mid.iloc[warmup:]
+        bb_lower = bb_lower.iloc[warmup:]
 
-    baseline_metrics = {
-        "return_pct": _clean_value(float(base_stats["Return [%]"])),
-        "buy_hold_return_pct": _clean_value(float(base_stats["Buy & Hold Return [%]"])),
-        "max_drawdown_pct": _clean_value(float(base_stats["Max. Drawdown [%]"])),
-        "sharpe_ratio": _clean_value(base_stats.get("Sharpe Ratio")),
-        "trades": int(base_stats["# Trades"]),
-        "win_rate_pct": _clean_value(base_stats.get("Win Rate [%]")),
-        "equity_final": _clean_value(float(base_stats["Equity Final [$]"])),
-        "exposure_time_pct": _clean_value(float(base_stats["Exposure Time [%]"])),
-    }
+        series_payload: dict[str, Any] = {
+            "dates": aligned_df.index.strftime("%Y-%m-%d").tolist(),
+            "close": [round(float(x), 4) for x in aligned_df["Close"]],
+            "fast_sma": [_clean_value(x) for x in fast_series],
+            "slow_sma": [_clean_value(x) for x in slow_series],
+            "bb_upper": [_clean_value(x) for x in bb_upper],
+            "bb_mid": [_clean_value(x) for x in bb_mid],
+            "bb_lower": [_clean_value(x) for x in bb_lower],
+            "equity": [round(float(x), 2) for x in hybrid_res["combined_equity"]],
+            "sma_equity": [round(float(x), 2) for x in hybrid_res["sma_100_equity"]],
+            "bb_equity": [round(float(x), 2) for x in hybrid_res["bb_100_equity"]],
+            "buy_hold_equity": [round(float(x), 2) for x in hybrid_res["bh_equity"]],
+        }
+
+        h_m = hybrid_res["hybrid_metrics"]
+        sma_m = hybrid_res["sma_100_metrics"]
+        bb_m = hybrid_res["bb_100_metrics"]
+        bh_m = hybrid_res["bh_metrics"]
+
+        base_stats_for_report: dict[str, Any] = {
+            **h_m,
+            "Buy & Hold Return [%]": bh_m["Return [%]"],
+        }
+        baseline_metrics = {
+            "return_pct": _clean_value(h_m["Return [%]"]),
+            "buy_hold_return_pct": _clean_value(bh_m["Return [%]"]),
+            "max_drawdown_pct": _clean_value(h_m["Max. Drawdown [%]"]),
+            "sharpe_ratio": _clean_value(h_m["Sharpe Ratio"]),
+            "trades": int(h_m["# Trades"]),
+            "win_rate_pct": _clean_value(h_m["Win Rate [%]"]),
+            "equity_final": _clean_value(h_m["Equity Final [$]"]),
+            "exposure_time_pct": None,
+        }
+        hybrid_improvements = {
+            "dd_vs_sma": _clean_value(float(h_m["Max. Drawdown [%]"]) - float(sma_m["Max. Drawdown [%]"])),
+            "dd_vs_bb": _clean_value(float(h_m["Max. Drawdown [%]"]) - float(bb_m["Max. Drawdown [%]"])),
+            "sharpe_vs_sma": (
+                _clean_value(float(h_m["Sharpe Ratio"]) - float(sma_m["Sharpe Ratio"]))
+                if pd.notna(h_m["Sharpe Ratio"]) and pd.notna(sma_m["Sharpe Ratio"])
+                else None
+            ),
+            "sharpe_vs_bb": (
+                _clean_value(float(h_m["Sharpe Ratio"]) - float(bb_m["Sharpe Ratio"]))
+                if pd.notna(h_m["Sharpe Ratio"]) and pd.notna(bb_m["Sharpe Ratio"])
+                else None
+            ),
+        }
+        serialized_trades = _serialize_trades(hybrid_res["trades_df"])
+        baseline_notes = _interpret_baseline(base_stats_for_report)
+        meta_start = aligned_df.index.min().strftime("%Y-%m-%d")
+        meta_end = aligned_df.index.max().strftime("%Y-%m-%d")
+        meta_rows = len(aligned_df)
+    else:
+        bt_base, base_stats = run_baseline(
+            data=df,
+            cash=req.cash,
+            commission=req.commission,
+            fast_window=req.fast_window,
+            slow_window=req.slow_window,
+            stop_loss=stop_loss,
+            strategy_type=req.strategy_type,
+            bb_window=req.bb_window,
+            bb_std=req.bb_std,
+        )
+
+        equity_curve = base_stats["_equity_curve"]
+        first_close = float(df["Close"].iloc[0])
+        buy_hold_equity = [round(float(req.cash * (c / first_close)), 2) for c in df["Close"]]
+
+        series_payload = {
+            "dates": df.index.strftime("%Y-%m-%d").tolist(),
+            "close": [round(float(x), 4) for x in df["Close"]],
+            "equity": [round(float(x), 2) for x in equity_curve["Equity"]],
+            "buy_hold_equity": buy_hold_equity,
+        }
+        if req.strategy_type == "bollinger_mr":
+            bb_upper, bb_mid, bb_lower = compute_bollinger_bands(
+                df["Close"], window=req.bb_window, num_std=req.bb_std
+            )
+            series_payload["bb_upper"] = [_clean_value(x) for x in bb_upper]
+            series_payload["bb_mid"] = [_clean_value(x) for x in bb_mid]
+            series_payload["bb_lower"] = [_clean_value(x) for x in bb_lower]
+        else:
+            fast_series = compute_sma(df["Close"], req.fast_window)
+            slow_series = compute_sma(df["Close"], req.slow_window)
+            series_payload["fast_sma"] = [_clean_value(x) for x in fast_series]
+            series_payload["slow_sma"] = [_clean_value(x) for x in slow_series]
+
+        base_stats_for_report = base_stats
+        baseline_metrics = {
+            "return_pct": _clean_value(float(base_stats["Return [%]"])),
+            "buy_hold_return_pct": _clean_value(float(base_stats["Buy & Hold Return [%]"])),
+            "max_drawdown_pct": _clean_value(float(base_stats["Max. Drawdown [%]"])),
+            "sharpe_ratio": _clean_value(base_stats.get("Sharpe Ratio")),
+            "trades": int(base_stats["# Trades"]),
+            "win_rate_pct": _clean_value(base_stats.get("Win Rate [%]")),
+            "equity_final": _clean_value(float(base_stats["Equity Final [$]"])),
+            "exposure_time_pct": _clean_value(float(base_stats["Exposure Time [%]"])),
+        }
+        serialized_trades = _serialize_trades(base_stats["_trades"])
+        baseline_notes = _interpret_baseline(base_stats)
+        meta_start = df.index.min().strftime("%Y-%m-%d")
+        meta_end = df.index.max().strftime("%Y-%m-%d")
+        meta_rows = len(df)
 
     response: dict[str, Any] = {
         "meta": {
@@ -288,22 +385,25 @@ def run_analysis(req: AnalyzeRequest) -> dict[str, Any]:
             "is_demo": req.demo,
             "from_cache": from_cache,
             "cache_path": str(cache_path) if cache_path else None,
-            "rows": len(df),
-            "start_date": df.index.min().strftime("%Y-%m-%d"),
-            "end_date": df.index.max().strftime("%Y-%m-%d"),
+            "rows": meta_rows,
+            "start_date": meta_start,
+            "end_date": meta_end,
             "cash": req.cash,
             "commission": req.commission,
             "fast_window": req.fast_window,
             "slow_window": req.slow_window,
             "bb_window": req.bb_window,
             "bb_std": req.bb_std,
+            "sma_weight": req.sma_weight,
             "stop_loss": stop_loss,
         },
         "baseline": {
             "metrics": baseline_metrics,
-            "interpretations": _interpret_baseline(base_stats),
+            "interpretations": baseline_notes,
             "series": series_payload,
-            "trades": _serialize_trades(base_stats["_trades"]),
+            "trades": serialized_trades,
+            "comparison_rows": _df_to_records(hybrid_comp_df) if hybrid_comp_df is not None else None,
+            "improvements": hybrid_improvements,
         },
     }
 
@@ -317,12 +417,18 @@ def run_analysis(req: AnalyzeRequest) -> dict[str, Any]:
             strategy_type=req.strategy_type,
             bb_window=req.bb_window,
             bb_std=req.bb_std,
+            sma_weight=req.sma_weight,
         )
         exp_b_df = run_experiment_b_commission(
             data=df,
             cash=req.cash,
             stop_loss=stop_loss,
             strategy_type=req.strategy_type,
+            fast_window=req.fast_window,
+            slow_window=req.slow_window,
+            bb_window=req.bb_window,
+            bb_std=req.bb_std,
+            sma_weight=req.sma_weight,
         )
         exp_c = run_experiment_c_oos(
             data=df,
@@ -330,14 +436,25 @@ def run_analysis(req: AnalyzeRequest) -> dict[str, Any]:
             commission=req.commission,
             stop_loss=stop_loss,
             strategy_type=req.strategy_type,
+            fast_window=req.fast_window,
+            slow_window=req.slow_window,
+            bb_window=req.bb_window,
+            bb_std=req.bb_std,
+            sma_weight=req.sma_weight,
         )
 
         sl_label = "关闭止损" if stop_loss is None else f"{stop_loss * 100:.0f}% 硬止损"
-        strategy_label = (
-            f"布林带均值回归 {req.bb_window}/{req.bb_std:.1f}σ + {sl_label}"
-            if req.strategy_type == "bollinger_mr"
-            else f"SMA {req.fast_window}/{req.slow_window} + {sl_label}"
-        )
+        if req.strategy_type == "hybrid_portfolio":
+            sma_pct = round(req.sma_weight * 100)
+            bb_pct = 100 - sma_pct
+            strategy_label = (
+                f"多策略组合 ({sma_pct}% SMA {req.fast_window}/{req.slow_window} + "
+                f"{bb_pct}% BB {req.bb_window}/{req.bb_std:.1f}σ + {sl_label})"
+            )
+        elif req.strategy_type == "bollinger_mr":
+            strategy_label = f"布林带均值回归 {req.bb_window}/{req.bb_std:.1f}σ + {sl_label}"
+        else:
+            strategy_label = f"SMA {req.fast_window}/{req.slow_window} + {sl_label}"
 
         html_path = save_baseline_plot(bt_base, OUTPUT_DIR / f"{symbol}_baseline.html")
         md_path = generate_markdown_report(
@@ -346,7 +463,7 @@ def run_analysis(req: AnalyzeRequest) -> dict[str, Any]:
             data=df,
             cash=req.cash,
             commission=req.commission,
-            baseline_stats=base_stats,
+            baseline_stats=base_stats_for_report,
             exp_a_df=exp_a_df,
             exp_b_df=exp_b_df,
             exp_c=exp_c,
@@ -355,6 +472,7 @@ def run_analysis(req: AnalyzeRequest) -> dict[str, Any]:
             is_demo=req.demo,
             strategy_type=req.strategy_type,
             strategy_label=strategy_label,
+            hybrid_comparison_df=hybrid_comp_df,
         )
 
         response["experiment_a"] = {

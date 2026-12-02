@@ -430,3 +430,96 @@ def test_web_api_bollinger_mr_endpoint(tmp_path, monkeypatch) -> None:
     assert payload["experiment_c"]["best_bb_window"] is not None
     assert payload["experiment_c"]["best_bb_std"] is not None
     assert len(payload["experiment_c"]["summary_rows"]) == 4
+
+
+def test_hybrid_portfolio_weights_and_subaccount_sum() -> None:
+    """验证 sma_weight=1.0/0.0 一致性与 sma_weight=0.5 净值精确相加。"""
+    from src.strategies import run_hybrid_portfolio_backtest
+
+    df = generate_demo_ohlcv(periods=350, seed=42)
+
+    # 1) sma_weight = 1.0 与纯双均线完全一致
+    h100 = run_hybrid_portfolio_backtest(
+        df, sma_weight=1.0, fast_window=20, slow_window=60, bb_window=20, bb_std=2.0
+    )
+    _, pure_sma = run_strategy_backtest(
+        df, fast_window=20, slow_window=60, stop_loss=0.05, strategy_type="sma_cross"
+    )
+    assert np.allclose(h100["combined_equity"].values, h100["sma_100_equity"].values)
+    assert h100["hybrid_metrics"]["Return [%]"] == pytest.approx(h100["sma_100_metrics"]["Return [%]"])
+    assert h100["hybrid_metrics"]["Return [%]"] == pytest.approx(float(pure_sma["Return [%]"]))
+    assert h100["hybrid_metrics"]["Max. Drawdown [%]"] == pytest.approx(float(pure_sma["Max. Drawdown [%]"]))
+    assert h100["hybrid_metrics"]["# Trades"] == int(pure_sma["# Trades"])
+
+    # 2) sma_weight = 0.0 与纯布林带完全一致
+    h0 = run_hybrid_portfolio_backtest(
+        df, sma_weight=0.0, fast_window=20, slow_window=60, bb_window=20, bb_std=2.0
+    )
+    _, pure_bb = run_strategy_backtest(
+        df, stop_loss=0.05, strategy_type="bollinger_mr", bb_window=20, bb_std=2.0
+    )
+    assert np.allclose(h0["combined_equity"].values, h0["bb_100_equity"].values)
+    assert h0["hybrid_metrics"]["Return [%]"] == pytest.approx(h0["bb_100_metrics"]["Return [%]"])
+    assert h0["hybrid_metrics"]["Max. Drawdown [%]"] == pytest.approx(h0["bb_100_metrics"]["Max. Drawdown [%]"])
+    assert h0["hybrid_metrics"]["# Trades"] == int(pure_bb["# Trades"])
+
+    # 3) sma_weight = 0.5 时，组合净值严格等于两子账户之和，且起跑权重与收益率严格线性一致
+    h50 = run_hybrid_portfolio_backtest(
+        df, sma_weight=0.5, fast_window=20, slow_window=60, bb_window=20, bb_std=2.0
+    )
+    expected_sum = h50["sma_sub_equity"].values + h50["bb_sub_equity"].values
+    assert np.allclose(h50["combined_equity"].values, expected_sum)
+    assert len(h50["combined_equity"]) == len(df) - 60
+    assert float(h50["combined_equity"].iloc[0]) == pytest.approx(100_000.0, abs=1e-6)
+    assert float(h50["sma_100_equity"].iloc[0]) == pytest.approx(100_000.0, abs=1e-6)
+    assert float(h50["bb_100_equity"].iloc[0]) == pytest.approx(100_000.0, abs=1e-6)
+    assert float(h50["bh_equity"].iloc[0]) == pytest.approx(100_000.0, abs=1e-6)
+
+    sma_sub_ret = (
+        float(h50["sma_sub_equity"].iloc[-1]) - float(h50["sma_sub_equity"].iloc[0])
+    ) / float(h50["sma_sub_equity"].iloc[0]) * 100.0
+    bb_sub_ret = (
+        float(h50["bb_sub_equity"].iloc[-1]) - float(h50["bb_sub_equity"].iloc[0])
+    ) / float(h50["bb_sub_equity"].iloc[0]) * 100.0
+    expected_combined_ret = 0.5 * sma_sub_ret + 0.5 * bb_sub_ret
+    assert float(h50["hybrid_metrics"]["Return [%]"]) == pytest.approx(
+        expected_combined_ret, abs=1e-6
+    )
+
+
+def test_web_api_hybrid_portfolio_endpoint(tmp_path, monkeypatch) -> None:
+    """验证 /api/analyze 传入 strategy_type='hybrid_portfolio' 返回完整结构。"""
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr("src.web_api.OUTPUT_DIR", tmp_path)
+    client = TestClient(app)
+
+    res = client.post(
+        "/api/analyze",
+        json={
+            "symbol": "SPY",
+            "demo": True,
+            "strategy_type": "hybrid_portfolio",
+            "sma_weight": 0.5,
+            "fast_window": 20,
+            "slow_window": 60,
+            "bb_window": 20,
+            "bb_std": 2.0,
+            "stop_loss": 0.05,
+            "run_experiments": True,
+        },
+    )
+    assert res.status_code == 200
+    payload = res.json()
+    assert payload["meta"]["strategy_type"] == "hybrid_portfolio"
+    assert payload["meta"]["sma_weight"] == pytest.approx(0.5)
+
+    series = payload["baseline"]["series"]
+    assert len(series["dates"]) == 1250 - 60
+    assert "equity" in series and "sma_equity" in series and "bb_equity" in series and "buy_hold_equity" in series
+    assert len(payload["baseline"]["comparison_rows"]) == 4
+    assert "improvements" in payload["baseline"]
+    assert len(payload["experiment_a"]["rows"]) == 4
+    assert len(payload["experiment_b"]["rows"]) == 3
+    assert len(payload["experiment_c"]["summary_rows"]) == 5
+    assert payload["experiment_c"]["grid_top_rows"] == []

@@ -74,7 +74,16 @@ def _interpret_exp_b(exp_b_df: pd.DataFrame) -> list[str]:
         return notes
 
     labels = list(dict.fromkeys(exp_b_df["策略类型"].astype(str).tolist()))
-    if len(labels) >= 2:
+    if len(labels) == 1:
+        only_label = labels[0]
+        subset = exp_b_df.sort_values("commission")
+        low_fee = subset.iloc[0]
+        high_fee = subset.iloc[-1]
+        drop = float(low_fee["Return [%]"]) - float(high_fee["Return [%]"])
+        notes.append(
+            f"- **组合手续费摩擦评估**：`{only_label}` 共交易 `{int(low_fee['# Trades'])}` 次，单边费率从 `{low_fee['单边手续费']}` 升至 `{high_fee['单边手续费']}` 时，净收益变化 `{-drop:+.2f}%`（从 `{low_fee['Return [%]']:.2f}%` 降至 `{high_fee['Return [%]']:.2f}%`）。"
+        )
+    elif len(labels) >= 2:
         high_label, low_label = labels[0], labels[1]
         high_freq = exp_b_df[exp_b_df["策略类型"] == high_label]
         low_freq = exp_b_df[exp_b_df["策略类型"] == low_label]
@@ -135,7 +144,7 @@ def generate_markdown_report(
     data: pd.DataFrame,
     cash: float,
     commission: float,
-    baseline_stats: pd.Series,
+    baseline_stats: pd.Series | dict,
     exp_a_df: pd.DataFrame,
     exp_b_df: pd.DataFrame,
     exp_c: ExperimentCResult,
@@ -144,6 +153,7 @@ def generate_markdown_report(
     is_demo: bool = False,
     strategy_type: str = "sma_cross",
     strategy_label: str = "",
+    hybrid_comparison_df: pd.DataFrame | None = None,
 ) -> Path:
     """汇总基准回测与三组对照实验，写入 Markdown 总结报告。"""
     path = Path(output_md_path)
@@ -170,12 +180,28 @@ def generate_markdown_report(
 
     data_mode_note = "离线合成行情 (`--demo`)" if is_demo else f"`{source}`"
     is_bb = strategy_type == "bollinger_mr"
-    baseline_title = strategy_label or ("布林带均值回归（20 日 / 2.0σ + 5% 硬止损）" if is_bb else "SMA 20/60 + 5% 硬止损")
-    exp_a_scope = "固定当前布林带参数" if is_bb else "固定当前均线参数"
-    best_param_desc = (
-        f"`bb_window={exp_c.best_bb_window}, bb_std={exp_c.best_bb_std}`"
-        if is_bb
-        else f"`fast_window={exp_c.best_fast}, slow_window={exp_c.best_slow}`（约束 `fast < slow`）"
+    is_hybrid = strategy_type == "hybrid_portfolio"
+    baseline_title = strategy_label or (
+        "多策略组合（双均线 + 布林带）"
+        if is_hybrid
+        else ("布林带均值回归（20 日 / 2.0σ + 5% 硬止损）" if is_bb else "SMA 20/60 + 5% 硬止损")
+    )
+    exp_a_scope = (
+        "固定当前组合参数与权重"
+        if is_hybrid
+        else ("固定当前布林带参数" if is_bb else "固定当前均线参数")
+    )
+    if is_hybrid:
+        best_param_desc = f"`{exp_c.best_param_label}`（固定权重与参数闭卷对比）"
+    elif is_bb:
+        best_param_desc = f"`bb_window={exp_c.best_bb_window}, bb_std={exp_c.best_bb_std}`"
+    else:
+        best_param_desc = f"`fast_window={exp_c.best_fast}, slow_window={exp_c.best_slow}`（约束 `fast < slow`）"
+
+    baseline_section_md = (
+        df_to_markdown(hybrid_comparison_df)
+        if is_hybrid and hybrid_comparison_df is not None
+        else df_to_markdown(baseline_table)
     )
 
     sections = [
@@ -189,7 +215,7 @@ def generate_markdown_report(
         "",
         f"## 1. 基准回测（{baseline_title}）",
         "",
-        df_to_markdown(baseline_table),
+        baseline_section_md,
         "",
         "**自动解读：**",
         *_interpret_baseline(baseline_stats),
@@ -212,7 +238,7 @@ def generate_markdown_report(
         "",
         f"- **训练集 (前 60%)**: `{exp_c.train_start}` ~ `{exp_c.train_end}`（`{exp_c.train_rows}` 条）",
         f"- **测试集 (后 40%)**: `{exp_c.test_start}` ~ `{exp_c.test_end}`（`{exp_c.test_rows}` 条）",
-        f"- **训练集网格最优参数**: {best_param_desc}",
+        f"- **参数方案**: {best_param_desc}",
         "",
         df_to_markdown(exp_c.summary_df),
         "",

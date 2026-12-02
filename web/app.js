@@ -57,14 +57,20 @@ function syncSliderLabels() {
   $("slow-val").textContent = `${$("slow_window").value} 日`;
   $("bb-window-val").textContent = `${$("bb_window").value} 日`;
   $("bb-std-val").textContent = `${Number($("bb_std").value).toFixed(1)}σ`;
+  const smaW = Number($("sma_weight_pct").value);
+  $("sma-weight-val").textContent = `双均线 ${smaW}% + 布林带 ${100 - smaW}%`;
   const sl = Number($("stop_loss_pct").value);
   $("sl-val").textContent = sl === 0 ? "关闭 (0%)" : `${sl}%`;
 }
 
 function syncStrategyUI() {
-  const isBB = $("strategy_type").value === "bollinger_mr";
-  $("sma-params").classList.toggle("hidden", isBB);
-  $("bb-params").classList.toggle("hidden", !isBB);
+  const strat = $("strategy_type").value;
+  const showSma = strat === "sma_cross" || strat === "hybrid_portfolio";
+  const showBb = strat === "bollinger_mr" || strat === "hybrid_portfolio";
+  const showHybrid = strat === "hybrid_portfolio";
+  $("sma-params").classList.toggle("hidden", !showSma);
+  $("bb-params").classList.toggle("hidden", !showBb);
+  $("hybrid-params").classList.toggle("hidden", !showHybrid);
 }
 
 function syncQuickChips() {
@@ -109,6 +115,7 @@ function buildRequest(runExperiments) {
     slow_window: Number($("slow_window").value),
     bb_window: Number($("bb_window").value),
     bb_std: Number($("bb_std").value),
+    sma_weight: Number($("sma_weight_pct").value) / 100.0,
     stop_loss: slPct === 0 ? null : slPct / 100.0,
     run_experiments: runExperiments,
   };
@@ -383,10 +390,46 @@ function renderAll(payload) {
   }
 
   const isBB = meta.strategy_type === "bollinger_mr";
-  $("price-chart-title").textContent = isBB
+  const isHybrid = meta.strategy_type === "hybrid_portfolio";
+
+  const compCard = $("hybrid-comparison-card");
+  if (isHybrid && baseline.comparison_rows && baseline.comparison_rows.length) {
+    compCard.classList.remove("hidden");
+    renderTable("hybrid-comparison-table", baseline.comparison_rows);
+    const imp = baseline.improvements || {};
+    const badges = [];
+    const addBadge = (label, val, unit = "") => {
+      if (val === null || val === undefined || Number.isNaN(Number(val))) return;
+      const num = Number(val);
+      const cls = num > 0 ? "positive" : num < 0 ? "negative" : "";
+      const sign = num > 0 ? "+" : "";
+      badges.push(`<span class="improvement-badge ${cls}">${label}: ${sign}${num.toFixed(2)}${unit}</span>`);
+    };
+    addBadge("回撤改善 vs 双均线", imp.dd_vs_sma, "%");
+    addBadge("回撤改善 vs 布林带", imp.dd_vs_bb, "%");
+    addBadge("夏普提升 vs 双均线", imp.sharpe_vs_sma, "");
+    addBadge("夏普提升 vs 布林带", imp.sharpe_vs_bb, "");
+    $("hybrid-improvements").innerHTML = badges.join("");
+  } else {
+    compCard.classList.add("hidden");
+    $("hybrid-comparison-table").innerHTML = "";
+    $("hybrid-improvements").innerHTML = "";
+  }
+
+  $("price-chart-title").textContent = isHybrid
+    ? "价格走势、双均线与布林带叠加及买卖点"
+    : isBB
     ? "价格走势、布林带上下轨与买卖点"
     : "价格走势、双均线与买卖点";
-  $("price-chart-legend").innerHTML = isBB
+  $("price-chart-legend").innerHTML = isHybrid
+    ? `
+      <span><i class="dot dot-price"></i>收盘价</span>
+      <span><i class="dot dot-fast"></i>SMA(${meta.fast_window})</span>
+      <span><i class="dot dot-slow"></i>SMA(${meta.slow_window})</span>
+      <span><i class="dot dot-sell"></i>布林上轨</span>
+      <span><i class="dot dot-buy"></i>布林下轨</span>
+    `
+    : isBB
     ? `
       <span><i class="dot dot-price"></i>收盘价</span>
       <span><i class="dot dot-sell"></i>布林上轨</span>
@@ -402,14 +445,38 @@ function renderAll(payload) {
       <span><i class="dot dot-buy"></i>买入</span>
       <span><i class="dot dot-sell"></i>卖出</span>
     `;
-  $("equity-strategy-legend").textContent = isBB
-    ? "布林带均值回归 + 止损策略"
-    : "双均线 + 止损策略";
-  $("exp-b-title").textContent = isBB
+
+  const smaPct = Math.round((meta.sma_weight ?? 0.5) * 100);
+  const bbPct = 100 - smaPct;
+  $("equity-chart-title").textContent = isHybrid
+    ? `账户净值对比：组合 (${smaPct}% SMA + ${bbPct}% BB) vs 单策略 vs 买入持有`
+    : "账户净值曲线：策略 vs 买入持有（Buy & Hold）";
+  $("equity-chart-legend").innerHTML = isHybrid
+    ? `
+      <span><i class="dot dot-equity"></i>组合策略净值</span>
+      <span><i class="dot dot-slow"></i>100% 双均线</span>
+      <span><i class="dot dot-buy"></i>100% 布林带</span>
+      <span><i class="dot dot-bh"></i>买入持有基准</span>
+    `
+    : `
+      <span><i class="dot dot-equity"></i><span>${isBB ? "布林带均值回归 + 止损策略" : "双均线 + 止损策略"}</span></span>
+      <span><i class="dot dot-bh"></i>买入躺平基准</span>
+    `;
+  $("exp-b-title").textContent = isHybrid
+    ? "实验 B：多策略组合在不同单边手续费下的摩擦对照"
+    : isBB
     ? "实验 B：紧轨道高频 (10/1.5σ) vs 宽轨道低频 (20/2.0σ) 手续费摩擦"
     : "实验 B：短均线高频 (5/10) vs 长均线低频 (20/60) 手续费摩擦";
 
-  const priceLines = isBB
+  const priceLines = isHybrid
+    ? [
+        { values: s.close, color: "#e2e8f0", width: 1.6 },
+        { values: s.fast_sma, color: "#f59e0b", width: 1.2 },
+        { values: s.slow_sma, color: "#a78bfa", width: 1.2 },
+        { values: s.bb_upper, color: "#f87171", width: 1.0 },
+        { values: s.bb_lower, color: "#34d399", width: 1.0 },
+      ]
+    : isBB
     ? [
         { values: s.close, color: "#e2e8f0", width: 1.7 },
         { values: s.bb_upper, color: "#f87171", width: 1.2 },
@@ -440,7 +507,12 @@ function renderAll(payload) {
         })
         .join("");
 
-      const indicatorRows = isBB
+      const indicatorRows = isHybrid
+        ? `
+          <div>SMA(${meta.fast_window}/${meta.slow_window}): ${formatNum(s.fast_sma[i], "", 2)} / ${formatNum(s.slow_sma[i], "", 2)}</div>
+          <div>布林上/下轨: ${formatNum(s.bb_upper[i], "", 2)} / ${formatNum(s.bb_lower[i], "", 2)}</div>
+        `
+        : isBB
         ? `
           <div>布林上轨: ${formatNum(s.bb_upper[i], "", 2)}</div>
           <div>布林中轨(${meta.bb_window}): ${formatNum(s.bb_mid[i], "", 2)}</div>
@@ -460,17 +532,35 @@ function renderAll(payload) {
     },
   });
 
+  const equityLines = isHybrid
+    ? [
+        { values: s.equity, color: "#38bdf8", width: 2.8 },
+        { values: s.sma_equity, color: "#a78bfa", width: 1.5 },
+        { values: s.bb_equity, color: "#10b981", width: 1.5 },
+        { values: s.buy_hold_equity, color: "#f59e0b", width: 1.4 },
+      ]
+    : [
+        { values: s.equity, color: "#38bdf8", width: 2.0 },
+        { values: s.buy_hold_equity, color: "#f59e0b", width: 1.6 },
+      ];
+
   renderLineChart("equity-chart-box", {
     dates: s.dates,
-    lines: [
-      { values: s.equity, color: "#38bdf8", width: 2.0 },
-      { values: s.buy_hold_equity, color: "#f59e0b", width: 1.6 },
-    ],
-    formatTooltip: (i) => `
-      <div><strong>${s.dates[i]}</strong></div>
-      <div>策略净值: ${formatNum(s.equity[i], "", 0)}</div>
-      <div>买入持有: ${formatNum(s.buy_hold_equity[i], "", 0)}</div>
-    `,
+    lines: equityLines,
+    formatTooltip: (i) =>
+      isHybrid
+        ? `
+          <div><strong>${s.dates[i]}</strong></div>
+          <div style="color:#38bdf8;"><strong>组合策略:</strong> ${formatNum(s.equity[i], "", 0)}</div>
+          <div style="color:#a78bfa;">100% 双均线: ${formatNum(s.sma_equity[i], "", 0)}</div>
+          <div style="color:#10b981;">100% 布林带: ${formatNum(s.bb_equity[i], "", 0)}</div>
+          <div style="color:#f59e0b;">买入持有: ${formatNum(s.buy_hold_equity[i], "", 0)}</div>
+        `
+        : `
+          <div><strong>${s.dates[i]}</strong></div>
+          <div>策略净值: ${formatNum(s.equity[i], "", 0)}</div>
+          <div>买入持有: ${formatNum(s.buy_hold_equity[i], "", 0)}</div>
+        `,
   });
 
   renderNotes("baseline-notes", baseline.interpretations);
@@ -478,16 +568,20 @@ function renderAll(payload) {
   $("trades-count-badge").textContent = `${baseline.trades.length} 笔`;
   renderTable(
     "trades-table",
-    baseline.trades.map((t, idx) => ({
-      "序号": idx + 1,
-      "买入日期": t.entry_time,
-      "卖出日期": t.exit_time,
-      "买入价": t.entry_price,
-      "卖出价": t.exit_price,
-      "股数": t.size,
-      "盈亏金额": t.pnl,
-      "收益率 [%]": t.return_pct,
-    }))
+    baseline.trades.map((t, idx) => {
+      const row = { "序号": idx + 1 };
+      if (t.strategy) {
+        row["子策略"] = t.strategy;
+      }
+      row["买入日期"] = t.entry_time;
+      row["卖出日期"] = t.exit_time;
+      row["买入价"] = t.entry_price;
+      row["卖出价"] = t.exit_price;
+      row["股数"] = t.size;
+      row["盈亏金额"] = t.pnl;
+      row["收益率 [%]"] = t.return_pct;
+      return row;
+    })
   );
 
   const fastOnlyHint = "当前仅运行了基准快速回测，请点击“运行完整分析与 3 组实验”刷新数据";
@@ -520,7 +614,9 @@ function renderAll(payload) {
           ? "20/60"
           : stratName.includes("10/1.5")
           ? "10/1.5σ"
-          : "20/2.0σ";
+          : stratName.includes("20/2.0")
+          ? "20/2.0σ"
+          : "组合";
         return {
           label: `${shortTag} (${r["单边手续费"]})`,
           value: r["Return [%]"],
@@ -536,9 +632,12 @@ function renderAll(payload) {
     $("exp-b-notes").innerHTML = `<li class="muted">${fastOnlyHint}</li>`;
   }
 
+  const gridSection = $("exp-c-grid-section");
   if (experiment_c) {
     const bestLabel = experiment_c.best_param_label || `${experiment_c.best_fast}/${experiment_c.best_slow}`;
-    $("exp-c-best-badge").textContent = `训练集最优: ${bestLabel}`;
+    $("exp-c-best-badge").textContent = experiment_c.strategy_type === "hybrid_portfolio"
+      ? `组合方案: ${bestLabel}`
+      : `训练集最优: ${bestLabel}`;
     $("exp-c-split").innerHTML = `
       <div class="split-block split-train">
         <strong>训练集 (前 60% In-Sample)</strong>
@@ -551,12 +650,19 @@ function renderAll(payload) {
     `;
     renderTable("exp-c-table", experiment_c.summary_rows);
     renderNotes("exp-c-notes", experiment_c.interpretations);
-    renderTable("exp-c-grid-table", experiment_c.grid_top_rows);
+    if (experiment_c.grid_top_rows && experiment_c.grid_top_rows.length) {
+      gridSection.classList.remove("hidden");
+      renderTable("exp-c-grid-table", experiment_c.grid_top_rows);
+    } else {
+      gridSection.classList.add("hidden");
+      $("exp-c-grid-table").innerHTML = "";
+    }
   } else {
     $("exp-c-best-badge").textContent = "-";
     $("exp-c-split").innerHTML = "";
     $("exp-c-table").innerHTML = `<p class="muted">${fastOnlyHint}</p>`;
     $("exp-c-notes").innerHTML = `<li class="muted">${fastOnlyHint}</li>`;
+    gridSection.classList.add("hidden");
     $("exp-c-grid-table").innerHTML = "";
   }
 
@@ -687,7 +793,10 @@ async function runAnalysis(runExperiments) {
     showError("开始日期必须严格早于结束日期。");
     return;
   }
-  if (reqBody.strategy_type === "sma_cross" && reqBody.fast_window >= reqBody.slow_window) {
+  if (
+    (reqBody.strategy_type === "sma_cross" || reqBody.strategy_type === "hybrid_portfolio") &&
+    reqBody.fast_window >= reqBody.slow_window
+  ) {
     showError(`短期均线 (${reqBody.fast_window}) 必须严格小于长期均线 (${reqBody.slow_window})。`);
     return;
   }
@@ -743,7 +852,7 @@ async function runAnalysis(runExperiments) {
 }
 
 function initUI() {
-  ["fast_window", "slow_window", "bb_window", "bb_std", "stop_loss_pct"].forEach((id) => {
+  ["fast_window", "slow_window", "bb_window", "bb_std", "sma_weight_pct", "stop_loss_pct"].forEach((id) => {
     $(id).addEventListener("input", syncSliderLabels);
   });
   syncSliderLabels();
