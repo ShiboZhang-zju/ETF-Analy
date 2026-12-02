@@ -94,6 +94,39 @@ pytest -v
 
 ---
 
+## 本地模拟盘每日自动运行指南（v1.0 闲钱轮动）
+
+支持使用定型后的 `v1.0` 策略（`510300 / 518880 / 513100`，`Top-2 + 波动率倒数 + 周频 5 日检查 + 5% 权重防抖带`）在本地持久化模拟实盘跟踪：
+
+```powershell
+# 1) 初始化个人模拟盘（默认保存在 data/paper_account/，已被 .gitignore 忽略）
+.venv\Scripts\python.exe paper_trader.py init --cash 10000 --commission 0.0001
+
+# 2) 每日收盘后手动触发推进（幂等 + 支持断电多日漏跑自动逐日补登）
+.venv\Scripts\python.exe paper_trader.py daily
+
+# 3) 随时查看持仓与 1/N 影子基准 Alpha（也可打开 Web 顶部「模拟盘实况」Tab）
+.venv\Scripts\python.exe paper_trader.py status
+```
+
+- **Windows 一键配置每日 `16:05` 自动运行（支持断电错过后开机自动补跑）**：
+
+```powershell
+# 注册定时任务（ETF-Analy-Paper-Daily）
+.\scripts\register_windows_task.ps1
+
+# 如需卸载定时任务
+.\scripts\register_windows_task.ps1 -Unregister
+```
+
+- **Linux / macOS `crontab` 示例（每个交易日周一至周五 16:05 自动执行）**：
+
+```cron
+5 16 * * 1-5 cd /path/to/ETF-Analy && /path/to/ETF-Analy/.venv/bin/python paper_trader.py daily >> data/paper_account/cron.log 2>&1
+```
+
+---
+
 ## 核心指标大白话解释
 
 | 指标名称 | 英文原名 | 大白话解释 |

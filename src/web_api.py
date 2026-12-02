@@ -53,12 +53,20 @@ from src.rotation import (
     run_rotation_experiment_3_oos,
     run_rotation_experiment_4_defense,
 )
+from src.paper_trading import (
+    DEFAULT_PAPER_DIR,
+    get_paper_status,
+    init_paper_account,
+    is_paper_initialized,
+    run_daily_simulation,
+)
 from src.strategies import StrategyType, compute_bollinger_bands, compute_sma
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 WEB_DIR = BASE_DIR / "web"
 OUTPUT_DIR = BASE_DIR / "outputs"
 DATA_DIR = BASE_DIR / "data"
+PAPER_ACCOUNT_DIR = DATA_DIR / "paper_account"
 
 SYMBOL_LABELS: dict[str, str] = {
     "SPY": "标普500 ETF",
@@ -126,6 +134,16 @@ class RotationRequest(BaseModel):
     safe_haven_symbol: Optional[str] = None
     weighting_method: WeightingMethod = "equal"
     vol_window: int = Field(default=20, ge=2, le=250)
+
+
+class PaperInitRequest(BaseModel):
+    """Web 看板一键初始化模拟盘请求参数。"""
+
+    cash: float = Field(default=10_000.0, gt=0)
+    commission: float = Field(default=0.0001, ge=0, lt=0.1)
+    min_commission: float = Field(default=0.0, ge=0)
+    force: bool = False
+    demo: bool = False
 
 
 def _clean_value(val: Any) -> Any:
@@ -786,3 +804,109 @@ def run_rotation_analysis(req: RotationRequest) -> dict[str, Any]:
             "markdown_report": md_path.read_text(encoding="utf-8"),
         },
     }
+
+
+def _build_paper_api_response(
+    status_res: dict[str, Any],
+    daily_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """将模拟盘状态字典清洗为合法 JSON 响应。"""
+    payload = {
+        "initialized": True,
+        "account_dir": str(PAPER_ACCOUNT_DIR),
+        "summary": {k: _clean_value(v) for k, v in status_res["summary"].items()},
+        "config": status_res["config"],
+        "holdings": [
+            {k: _clean_value(v) for k, v in row.items()}
+            for row in status_res["holdings"]
+        ],
+        "pending_orders": status_res["pending_orders"],
+        "qdii_alerts": status_res["qdii_alerts"],
+        "recent_trades": [
+            {k: _clean_value(v) for k, v in row.items()}
+            for row in status_res["recent_trades"]
+        ],
+        "nav_history": [
+            {k: _clean_value(v) for k, v in row.items()}
+            for row in status_res["nav_history"]
+        ],
+        "warnings": status_res.get("warnings", []),
+        "report_url": "/outputs/paper_status.md",
+    }
+    if daily_info is not None:
+        payload["daily_result"] = {
+            "up_to_date": bool(daily_info["up_to_date"]),
+            "message": daily_info["message"],
+            "processed_dates": daily_info["processed_dates"],
+            "trades_executed_count": len(daily_info["trades_executed"]),
+        }
+    return payload
+
+
+@app.get("/api/paper/status")
+def paper_status_endpoint() -> dict[str, Any]:
+    """读取默认模拟盘账本状态、持仓明细、待执行订单与净值曲线。"""
+    if not is_paper_initialized(PAPER_ACCOUNT_DIR):
+        return {
+            "initialized": False,
+            "account_dir": str(PAPER_ACCOUNT_DIR),
+        }
+    try:
+        res = get_paper_status(
+            account_dir=PAPER_ACCOUNT_DIR,
+            refresh=False,
+            data_dir=DATA_DIR,
+            output_md_path=OUTPUT_DIR / "paper_status.md",
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"读取模拟盘状态失败：{exc}") from exc
+    return _build_paper_api_response(res)
+
+
+@app.post("/api/paper/init")
+def paper_init_endpoint(req: PaperInitRequest) -> dict[str, Any]:
+    """在网页端一键初始化默认 v1.0 模拟盘账本与 1/N 影子基准。"""
+    try:
+        init_paper_account(
+            cash=req.cash,
+            commission=req.commission,
+            min_commission=req.min_commission,
+            account_dir=PAPER_ACCOUNT_DIR,
+            data_dir=DATA_DIR,
+            demo=req.demo,
+            refresh=not req.demo,
+            force=req.force,
+        )
+        res = get_paper_status(
+            account_dir=PAPER_ACCOUNT_DIR,
+            refresh=False,
+            data_dir=DATA_DIR,
+            output_md_path=OUTPUT_DIR / "paper_status.md",
+        )
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"模拟盘初始化失败：{exc}") from exc
+    return _build_paper_api_response(res)
+
+
+@app.post("/api/paper/daily")
+def paper_daily_endpoint() -> dict[str, Any]:
+    """触发模拟盘幂等每日推进与断电补登至最新交易日。"""
+    if not is_paper_initialized(PAPER_ACCOUNT_DIR):
+        raise HTTPException(status_code=400, detail="模拟盘尚未初始化，请先创建模拟盘账户。")
+    try:
+        daily_info = run_daily_simulation(
+            account_dir=PAPER_ACCOUNT_DIR,
+            refresh=True,
+            data_dir=DATA_DIR,
+        )
+        status_res = get_paper_status(
+            account_dir=PAPER_ACCOUNT_DIR,
+            refresh=False,
+            data_dir=DATA_DIR,
+            output_md_path=OUTPUT_DIR / "paper_status.md",
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"每日补登推进失败：{exc}") from exc
+    return _build_paper_api_response(status_res, daily_info=daily_info)

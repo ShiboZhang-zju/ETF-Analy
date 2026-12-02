@@ -9,6 +9,7 @@ __pycache__/
 
 # Data and generated outputs
 data/
+data/paper_account/
 outputs/
 
 # Test & tool caches

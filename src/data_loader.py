@@ -157,10 +157,11 @@ def _fetch_from_akshare(
     symbol: str,
     start: Optional[str] = None,
     end: Optional[str] = None,
+    adjust: str = "hfq",
 ) -> pd.DataFrame:
-    """从 akshare 拉取 A 股 ETF 后复权（adjust='hfq'）日线行情。
+    """从 akshare 拉取 A 股 ETF 日线行情（支持 'hfq' 后复权与 '' 不复权）。
 
-    优先使用东方财富接口；若遇到限流或断连，自动降级至腾讯后复权接口。
+    优先使用东方财富接口；若遇到限流或断连，自动降级至腾讯接口。
     """
     import akshare as ak
 
@@ -175,7 +176,7 @@ def _fetch_from_akshare(
             period="daily",
             start_date=start_date,
             end_date=end_date,
-            adjust="hfq",
+            adjust=adjust,
         )
     except Exception as exc:
         em_error = exc
@@ -187,11 +188,11 @@ def _fetch_from_akshare(
                 symbol=tx_symbol,
                 start_date=start_date,
                 end_date=end_date,
-                adjust="hfq",
+                adjust=adjust,
             )
         except Exception as tx_exc:
             raise RuntimeError(
-                f"akshare 拉取标的 {symbol} 失败（东财: {em_error}; 腾讯: {tx_exc}）。"
+                f"akshare 拉取标的 {symbol} (adjust='{adjust}') 失败（东财: {em_error}; 腾讯: {tx_exc}）。"
             ) from tx_exc
 
     if raw is None or raw.empty:
@@ -308,6 +309,65 @@ def load_etf_data(
         raw = _fetch_from_yfinance(symbol=symbol, period=period, start=start, end=end)
     else:
         raw = _fetch_from_akshare(symbol=symbol, start=start, end=end)
+
+    cleaned = standardize_ohlcv(raw)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cleaned.to_csv(cache_path, index_label="Date")
+
+    if start or end:
+        cleaned = _slice_date_range(cleaned, start=start, end=end)
+    return cleaned, cache_path, False
+
+
+def load_unadjusted_etf_data(
+    symbol: str = "510300",
+    source: str = "akshare",
+    period: str = "5y",
+    start: Optional[str] = None,
+    end: Optional[str] = None,
+    refresh: bool = False,
+    data_dir: str | Path = "data",
+    demo: bool = False,
+) -> tuple[pd.DataFrame, Path | None, bool]:
+    """加载并缓存单只 ETF 不复权（adjust=''）真实价格日线，用于模拟盘份额与市值计算。"""
+    if demo:
+        return load_etf_data(
+            symbol=symbol,
+            source=source,
+            period=period,
+            start=start,
+            end=end,
+            refresh=refresh,
+            data_dir=data_dir,
+            demo=True,
+        )
+
+    source_norm = source.strip().lower()
+    if source_norm not in {"yfinance", "akshare"}:
+        raise ValueError(f"不支持的数据源: {source}，仅支持 'yfinance' 或 'akshare'。")
+
+    cache_dir = Path(data_dir)
+    cache_path = cache_dir / f"{source_norm}_{symbol}_raw.csv"
+
+    if cache_path.exists() and not refresh:
+        cached_raw = pd.read_csv(cache_path, index_col=0, parse_dates=True)
+        cleaned = standardize_ohlcv(cached_raw)
+        if start or end:
+            cleaned = _slice_date_range(cleaned, start=start, end=end)
+        return cleaned, cache_path, True
+
+    if source_norm == "yfinance":
+        import yfinance as yf
+
+        ticker = yf.Ticker(symbol)
+        if start or end:
+            raw = ticker.history(start=start, end=end, interval="1d", auto_adjust=False)
+        else:
+            raw = ticker.history(period=period, interval="1d", auto_adjust=False)
+        if raw is None or raw.empty:
+            raise RuntimeError(f"yfinance 未返回标的 {symbol} 的不复权行情数据。")
+    else:
+        raw = _fetch_from_akshare(symbol=symbol, start=start, end=end, adjust="")
 
     cleaned = standardize_ohlcv(raw)
     cache_dir.mkdir(parents=True, exist_ok=True)

@@ -19,6 +19,7 @@
       <div class="mode-switch" role="tablist" aria-label="系统模式切换">
         <button type="button" class="mode-tab active" data-app-mode="single">单 ETF 策略沙盒</button>
         <button type="button" class="mode-tab" data-app-mode="rotation">多 ETF 动量轮动</button>
+        <button type="button" class="mode-tab" data-app-mode="paper">模拟盘实况</button>
       </div>
       <span id="demo-pill" class="pill pill-warn">当前使用离线合成数据</span>
       <span id="status-pill" class="pill pill-neutral">就绪 · 次日开盘成交（无未来函数）</span>
@@ -615,6 +616,128 @@
           <pre id="rot-markdown-preview" class="markdown-pre">尚未运行轮动回测。</pre>
         </div>
       </div>
+    </section>
+  </main>
+
+  <main id="paper-mode-root" class="paper-layout hidden">
+    <div id="paper-loading-bar" class="loading-bar hidden">
+      <div class="spinner"></div>
+      <span>正在同步最新行情与计算模拟盘净值，请稍候...</span>
+    </div>
+    <div id="paper-error" class="alert alert-error hidden"></div>
+
+    <section id="paper-uninit-card" class="card">
+      <div class="card-head">
+        <h3>初始化本地 v1.0 模拟盘（闲钱定投轮动）</h3>
+        <span class="badge-note">510300 / 518880 / 513100 · Top-2 · 波动率倒数 · 周频</span>
+      </div>
+      <p class="muted" style="margin:0 0 14px;">
+        初始化将在本地 <code>data/paper_account/</code> 创建模拟盘账本与同步 <code>1/N</code> 等权躺平影子基准账户，账本已配置 <code>.gitignore</code> 隔离。
+      </p>
+      <div class="paper-init-grid">
+        <label class="field">
+          <span>初始本金（元）</span>
+          <input id="paper_init_cash" type="number" min="1000" step="1000" value="10000" />
+        </label>
+        <label class="field">
+          <span>佣金费率</span>
+          <select id="paper_init_commission">
+            <option value="0.0001" selected>0.01%（万 1）</option>
+            <option value="0.00025">0.025%（万 2.5）</option>
+            <option value="0.0003">0.03%（万 3）</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>最低佣金（元）</span>
+          <select id="paper_init_min_comm">
+            <option value="0" selected>0 元（免五）</option>
+            <option value="5">5 元（传统最低）</option>
+          </select>
+        </label>
+      </div>
+      <label class="toggle-row" style="margin-top:10px;">
+        <input id="paper_init_demo" type="checkbox" />
+        <span>使用离线演示行情初始化（仅用于无外网测试）</span>
+      </label>
+      <div class="actions" style="margin-top:14px;max-width:320px;">
+        <button id="paper-init-btn" type="button" class="btn btn-primary">
+          一键初始化模拟盘与 1/N 影子基准
+        </button>
+      </div>
+    </section>
+
+    <section id="paper-dashboard" class="paper-stack hidden">
+      <section class="card paper-toolbar">
+        <div>
+          <h3 style="margin-bottom:4px;">v1.0 本地模拟盘实况看板</h3>
+          <div id="paper-sync-info" class="muted" style="font-size:12.5px;">上次处理日期：-</div>
+        </div>
+        <div class="paper-toolbar-actions">
+          <span id="paper-sync-msg" class="badge-note hidden"></span>
+          <button id="paper-daily-btn" type="button" class="btn btn-primary" style="width:auto;padding:10px 18px;">
+            立即同步至最新交易日
+          </button>
+        </div>
+      </section>
+
+      <section class="kpi-grid">
+        <article class="kpi-card">
+          <span class="kpi-label">模拟盘总资产 <em title="当前可用现金 + 持仓证券真实不复权市值">?</em></span>
+          <strong class="kpi-value" id="paper-kpi-asset">-</strong>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">模拟盘累计收益 <em title="相对初始本金的累计收益率">?</em></span>
+          <strong class="kpi-value" id="paper-kpi-ret">-</strong>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">历史最大回撤 <em title="模拟盘每日盯市净值峰谷最大回撤">?</em></span>
+          <strong class="kpi-value" id="paper-kpi-dd">-</strong>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">1/N 躺平基准收益 <em title="同日等权买入持有510300/518880/513100不操作">?</em></span>
+          <strong class="kpi-value" id="paper-kpi-bench">-</strong>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">超额收益 (Alpha) <em title="模拟盘累计收益减去 1/N 影子基准收益">?</em></span>
+          <strong class="kpi-value" id="paper-kpi-alpha">-</strong>
+        </article>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h3>v1.0 模拟盘净值 vs 1/N 等权影子基准</h3>
+          <div id="paper-nav-legend" class="legend">
+            <span><i class="dot dot-equity"></i>v1.0 模拟盘</span>
+            <span><i class="dot dot-bh"></i>1/N 等权影子基准</span>
+          </div>
+        </div>
+        <div class="chart-box" id="paper-nav-chart-box"></div>
+      </section>
+
+      <section class="card" id="paper-pending-card">
+        <div class="card-head">
+          <h3>待执行调仓提示区（下一交易日开盘成交）</h3>
+          <span id="paper-pending-badge" class="badge-note">0 笔待执行</span>
+        </div>
+        <div id="paper-qdii-alert" class="alert alert-warn hidden" style="margin-bottom:10px;"></div>
+        <div id="paper-pending-table" class="table-wrap"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h3>当前持仓明细（真实不复权估值）</h3>
+          <span id="paper-cash-badge" class="badge-note">可用现金：-</span>
+        </div>
+        <div id="paper-holdings-table" class="table-wrap"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h3>历史成交流水</h3>
+          <span id="paper-trades-badge" class="badge-note">0 笔成交</span>
+        </div>
+        <div id="paper-trades-table" class="table-wrap"></div>
+      </section>
     </section>
   </main>
 

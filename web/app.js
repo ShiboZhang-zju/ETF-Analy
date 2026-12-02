@@ -969,6 +969,11 @@ function initUI() {
   $("run-full-btn").addEventListener("click", () => runAnalysis(true));
   $("run-fast-btn").addEventListener("click", () => runAnalysis(false));
 
+  const paperInitBtn = $("paper-init-btn");
+  if (paperInitBtn) paperInitBtn.addEventListener("click", initPaperFromUI);
+  const paperDailyBtn = $("paper-daily-btn");
+  if (paperDailyBtn) paperDailyBtn.addEventListener("click", syncPaperDailyFromUI);
+
   // 加载本地已缓存实盘标的（如 518880 黄金ETF / 513100 纳指ETF）
   loadCachedShowcase();
   // 页面加载时自动用默认配置跑一次完整演示回测
@@ -990,8 +995,18 @@ function switchAppMode(mode) {
     b.classList.toggle("active", b.dataset.appMode === mode);
   });
   const isRot = mode === "rotation";
-  $("single-mode-root").classList.toggle("hidden", isRot);
+  const isPaper = mode === "paper";
+  $("single-mode-root").classList.toggle("hidden", isRot || isPaper);
   $("rotation-mode-root").classList.toggle("hidden", !isRot);
+  $("paper-mode-root").classList.toggle("hidden", !isPaper);
+
+  if (isPaper) {
+    syncDemoNotice(false);
+    const dl = $("download-report-btn");
+    dl.classList.add("hidden");
+    fetchPaperStatus();
+    return;
+  }
 
   if (isRot) {
     syncDemoNotice($("rot_demo").checked);
@@ -1448,6 +1463,232 @@ async function runRotationAnalysis() {
   } finally {
     $("rot-loading-bar").classList.add("hidden");
     $("run-rotation-btn").disabled = false;
+  }
+}
+
+function showPaperError(msg) {
+  const box = $("paper-error");
+  if (!box) return;
+  if (!msg) {
+    box.classList.add("hidden");
+    box.textContent = "";
+  } else {
+    box.textContent = msg;
+    box.classList.remove("hidden");
+  }
+}
+
+async function parseJsonResponse(res) {
+  const rawText = await res.text();
+  let data = null;
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      data = null;
+    }
+  }
+  if (!res.ok) {
+    const detail =
+      data && data.detail
+        ? typeof data.detail === "string"
+          ? data.detail
+          : JSON.stringify(data.detail)
+        : rawText.slice(0, 200).trim();
+    throw new Error(detail ? `请求失败 (${res.status}): ${detail}` : `请求失败 (${res.status})`);
+  }
+  if (!data) {
+    throw new Error(`服务器返回了非 JSON 响应 (${res.status})`);
+  }
+  return data;
+}
+
+function renderPaperDashboard(payload) {
+  showPaperError("");
+  const uninitCard = $("paper-uninit-card");
+  const dash = $("paper-dashboard");
+
+  if (!payload || !payload.initialized) {
+    uninitCard.classList.remove("hidden");
+    dash.classList.add("hidden");
+    $("status-pill").textContent = "本地模拟盘 · 尚未初始化";
+    $("status-pill").className = "pill pill-neutral";
+    return;
+  }
+
+  uninitCard.classList.add("hidden");
+  dash.classList.remove("hidden");
+
+  const { summary, config, holdings, pending_orders, qdii_alerts, recent_trades, nav_history, daily_result, report_url } = payload;
+  syncDemoNotice(Boolean(config && config.demo));
+
+  const pill = $("status-pill");
+  pill.textContent = `本地模拟盘 v1.0 · 估值日 ${summary.as_of_date} · Alpha ${summary.alpha_pct >= 0 ? "+" : ""}${formatNum(summary.alpha_pct, "%", 2)}`;
+  pill.className = "pill pill-ok";
+
+  if (report_url) {
+    const dl = $("download-report-btn");
+    dl.href = `${report_url}?t=${Date.now()}`;
+    dl.download = "paper_status.md";
+    dl.classList.remove("hidden");
+  }
+
+  const rebCycle = config ? Number(config.rebalance_days || 5) : 5;
+  const daysSince = Number(summary.trading_days_since_rebalance || 0);
+  const daysLeft = Math.max(0, rebCycle - daysSince);
+  $("paper-sync-info").textContent = `上次完成收盘处理: ${summary.last_processed_date || summary.as_of_date} | 上次信号日: ${summary.last_signal_date || "尚未建仓"} | 距下次周期检查: ${daysLeft} 个交易日`;
+
+  const syncMsgEl = $("paper-sync-msg");
+  if (daily_result && daily_result.message) {
+    syncMsgEl.textContent = daily_result.message;
+    syncMsgEl.classList.remove("hidden");
+  } else {
+    syncMsgEl.classList.add("hidden");
+  }
+
+  $("paper-kpi-asset").textContent = formatNum(summary.total_asset, "", 2);
+  $("paper-kpi-asset").className = "kpi-value";
+  setMetricCard("paper-kpi-ret", summary.return_pct, "%", true);
+  setMetricCard("paper-kpi-dd", summary.max_drawdown_pct, "%", true);
+  setMetricCard("paper-kpi-bench", summary.benchmark_return_pct, "%", true);
+  setMetricCard("paper-kpi-alpha", summary.alpha_pct, "%", true);
+
+  if (Array.isArray(nav_history) && nav_history.length >= 2) {
+    const dates = nav_history.map((r) => r.date);
+    const portVals = nav_history.map((r) => Number(r.total_asset));
+    const benchVals = nav_history.map((r) => Number(r.benchmark_asset));
+    renderLineChart("paper-nav-chart-box", {
+      dates,
+      lines: [
+        { values: portVals, color: "#38bdf8", width: 2.6 },
+        { values: benchVals, color: "#f59e0b", width: 1.8 },
+      ],
+      formatTooltip: (i) => `
+        <div><strong>${dates[i]}</strong></div>
+        <div style="color:#38bdf8;">v1.0 模拟盘: ${formatNum(portVals[i], "", 2)} (${formatNum(nav_history[i].return_pct, "%", 2)})</div>
+        <div style="color:#f59e0b;">1/N 影子基准: ${formatNum(benchVals[i], "", 2)} (${formatNum(nav_history[i].benchmark_return_pct, "%", 2)})</div>
+      `,
+    });
+  } else {
+    $("paper-nav-chart-box").innerHTML = `<p class="muted" style="padding:18px 8px;">已建立初始建仓基准快照（当前共 ${(nav_history || []).length} 个交易日）。当市场进入下一交易日后点击「立即同步至最新交易日」，即可绘制每日净值对比折线图。</p>`;
+  }
+
+  const orders = Array.isArray(pending_orders) ? pending_orders : [];
+  $("paper-pending-badge").textContent = `${orders.length} 笔待执行`;
+  const qdiiBox = $("paper-qdii-alert");
+  if (Array.isArray(qdii_alerts) && qdii_alerts.length > 0) {
+    qdiiBox.textContent = `跨境溢价提醒：待买入订单含 QDII 标的 (${qdii_alerts.join(", ")})，请在下一交易日开盘前核对券商实时 IOPV 溢价率；若溢价过高，可在 CLI 使用 paper_trader.py execute --skip ${qdii_alerts[0]} 跳过。`;
+    qdiiBox.classList.remove("hidden");
+  } else {
+    qdiiBox.classList.add("hidden");
+  }
+
+  if (orders.length > 0) {
+    renderTable(
+      "paper-pending-table",
+      orders.map((o) => ({
+        "信号日": o.signal_date || summary.last_signal_date || "-",
+        "方向": o.side === "SELL" ? "卖出" : "买入",
+        "标的": o.symbol,
+        "计划股数": o.shares,
+        "参考收盘价": o.est_price,
+        "估算金额": o.est_amount,
+        "目标权重": `${((Number(o.target_weight) || 0) * 100).toFixed(1)}%`,
+        "原因": o.reason,
+      }))
+    );
+  } else {
+    $("paper-pending-table").innerHTML = `<p class="muted">当前无待执行调仓订单（处于持仓观察期或已命中 5% 权重防抖带）。</p>`;
+  }
+
+  $("paper-cash-badge").textContent = `可用现金: ${formatNum(summary.cash, "", 2)} (${formatNum(summary.cash_pct, "%", 1)})`;
+  if (Array.isArray(holdings) && holdings.length > 0) {
+    renderTable("paper-holdings-table", holdings);
+  } else {
+    $("paper-holdings-table").innerHTML = `<p class="muted">当前为空仓状态（100% 现金）。</p>`;
+  }
+
+  const tradeList = Array.isArray(recent_trades) ? recent_trades : [];
+  $("paper-trades-badge").textContent = `${summary.trade_count} 笔成交 · 累计佣金 ${formatNum(summary.total_commission, "", 2)}`;
+  if (tradeList.length > 0) {
+    renderTable(
+      "paper-trades-table",
+      tradeList.map((t) => ({
+        "成交日": t.date,
+        "标的": t.symbol,
+        "方向": t.side,
+        "股数": t.shares,
+        "成交价": t.price,
+        "成交额": t.amount,
+        "佣金": t.commission,
+        "备注": t.reason,
+      }))
+    );
+  } else {
+    $("paper-trades-table").innerHTML = `<p class="muted">暂无历史成交记录。</p>`;
+  }
+}
+
+async function fetchPaperStatus() {
+  showPaperError("");
+  $("paper-loading-bar").classList.remove("hidden");
+  try {
+    const res = await fetch("/api/paper/status");
+    const data = await parseJsonResponse(res);
+    renderPaperDashboard(data);
+  } catch (err) {
+    showPaperError(err.message);
+  } finally {
+    $("paper-loading-bar").classList.add("hidden");
+  }
+}
+
+async function initPaperFromUI() {
+  showPaperError("");
+  const cashVal = Number($("paper_init_cash").value);
+  if (Number.isNaN(cashVal) || cashVal < 1000) {
+    showPaperError("初始本金必须为不小于 1000 的数字。");
+    return;
+  }
+  $("paper-loading-bar").classList.remove("hidden");
+  $("paper-init-btn").disabled = true;
+  try {
+    const res = await fetch("/api/paper/init", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        cash: cashVal,
+        commission: Number($("paper_init_commission").value),
+        min_commission: Number($("paper_init_min_comm").value),
+        demo: $("paper_init_demo").checked,
+      }),
+    });
+    const data = await parseJsonResponse(res);
+    renderPaperDashboard(data);
+  } catch (err) {
+    showPaperError(err.message);
+  } finally {
+    $("paper-loading-bar").classList.add("hidden");
+    $("paper-init-btn").disabled = false;
+  }
+}
+
+async function syncPaperDailyFromUI() {
+  showPaperError("");
+  $("paper-loading-bar").classList.remove("hidden");
+  $("paper-daily-btn").disabled = true;
+  try {
+    const res = await fetch("/api/paper/daily", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+    });
+    const data = await parseJsonResponse(res);
+    renderPaperDashboard(data);
+  } catch (err) {
+    showPaperError(err.message);
+  } finally {
+    $("paper-loading-bar").classList.add("hidden");
+    $("paper-daily-btn").disabled = false;
   }
 }
 
