@@ -36,18 +36,22 @@ from src.report import (
     _interpret_rotation_exp1,
     _interpret_rotation_exp2,
     _interpret_rotation_exp3,
+    _interpret_rotation_exp4,
     generate_markdown_report,
     generate_rotation_markdown_report,
     save_baseline_plot,
 )
 from src.rotation import (
     DEFAULT_ROTATION_SYMBOLS,
+    DEFAULT_SAFE_HAVEN_SYMBOL,
     StopLossAction,
+    WeightingMethod,
     load_rotation_universe,
     run_rotation_backtest,
     run_rotation_experiment_1,
     run_rotation_experiment_2,
     run_rotation_experiment_3_oos,
+    run_rotation_experiment_4_defense,
 )
 from src.strategies import StrategyType, compute_bollinger_bands, compute_sma
 
@@ -118,6 +122,10 @@ class RotationRequest(BaseModel):
     switch_buffer: float = Field(default=0.0, ge=0.0, le=0.5)
     stop_loss: Optional[float] = Field(default=DEFAULT_STOP_LOSS, ge=0, lt=1)
     stop_loss_action: StopLossAction = "hold_cash"
+    top_k: int = Field(default=1, ge=1, le=20)
+    safe_haven_symbol: Optional[str] = None
+    weighting_method: WeightingMethod = "equal"
+    vol_window: int = Field(default=20, ge=2, le=250)
 
 
 def _clean_value(val: Any) -> Any:
@@ -553,6 +561,16 @@ def run_rotation_analysis(req: RotationRequest) -> dict[str, Any]:
                 clean_symbols.append(sym)
     if len(clean_symbols) < 2:
         raise HTTPException(status_code=422, detail="多标的轮动至少需要 2 只不同的 ETF 代码。")
+    if req.top_k > len(clean_symbols):
+        raise HTTPException(status_code=422, detail=f"top_k ({req.top_k}) 不能超过标的池数量 ({len(clean_symbols)})。")
+
+    eff_safe = (
+        None
+        if (req.safe_haven_symbol is None or req.safe_haven_symbol.strip().upper() in {"", "NONE", "CASH"})
+        else req.safe_haven_symbol.strip()
+    )
+    if eff_safe and eff_safe in clean_symbols:
+        raise HTTPException(status_code=422, detail=f"避险资产 {eff_safe} 不能与进攻标的池重复。")
 
     stop_loss = None if req.stop_loss is None or req.stop_loss == 0 else float(req.stop_loss)
 
@@ -566,6 +584,7 @@ def run_rotation_analysis(req: RotationRequest) -> dict[str, Any]:
             refresh=req.refresh,
             data_dir=DATA_DIR,
             demo=req.demo,
+            safe_haven_symbol=eff_safe,
         )
         rot_res = run_rotation_backtest(
             price_map=price_map,
@@ -578,6 +597,10 @@ def run_rotation_analysis(req: RotationRequest) -> dict[str, Any]:
             stop_loss_action=req.stop_loss_action,
             commission=req.commission,
             cash=req.cash,
+            top_k=req.top_k,
+            safe_haven_symbol=eff_safe,
+            weighting_method=req.weighting_method,
+            vol_window=req.vol_window,
         )
         exp1 = run_rotation_experiment_1(
             price_map=price_map,
@@ -589,6 +612,9 @@ def run_rotation_analysis(req: RotationRequest) -> dict[str, Any]:
             stop_loss=stop_loss,
             commission=req.commission,
             cash=req.cash,
+            safe_haven_symbol=eff_safe,
+            weighting_method=req.weighting_method,
+            vol_window=req.vol_window,
         )
         exp2_df = run_rotation_experiment_2(
             price_map=price_map,
@@ -599,6 +625,10 @@ def run_rotation_analysis(req: RotationRequest) -> dict[str, Any]:
             stop_loss_action=req.stop_loss_action,
             commission=req.commission,
             cash=req.cash,
+            top_k=req.top_k,
+            safe_haven_symbol=eff_safe,
+            weighting_method=req.weighting_method,
+            vol_window=req.vol_window,
         )
         exp3 = run_rotation_experiment_3_oos(
             price_map=price_map,
@@ -609,6 +639,27 @@ def run_rotation_analysis(req: RotationRequest) -> dict[str, Any]:
             stop_loss_action=req.stop_loss_action,
             commission=req.commission,
             cash=req.cash,
+            top_k=req.top_k,
+            safe_haven_symbol=eff_safe,
+            weighting_method=req.weighting_method,
+            vol_window=req.vol_window,
+        )
+        exp4 = run_rotation_experiment_4_defense(
+            price_map=price_map,
+            symbols=clean_symbols,
+            safe_haven_symbol=eff_safe or DEFAULT_SAFE_HAVEN_SYMBOL,
+            lookback=req.lookback,
+            rebalance_days=req.rebalance_days,
+            vol_window=req.vol_window,
+            top_k=2,
+            use_cash_filter=req.use_cash_filter,
+            switch_buffer=req.switch_buffer,
+            stop_loss=stop_loss,
+            stop_loss_action=req.stop_loss_action,
+            commission=req.commission,
+            cash=req.cash,
+            data_dir=DATA_DIR,
+            demo=req.demo,
         )
     except HTTPException:
         raise
@@ -632,15 +683,47 @@ def run_rotation_analysis(req: RotationRequest) -> dict[str, Any]:
         switch_buffer=req.switch_buffer,
         stop_loss=stop_loss,
         stop_loss_action=req.stop_loss_action,
+        top_k=req.top_k,
+        safe_haven_symbol=eff_safe,
+        weighting_method=req.weighting_method,
+        vol_window=req.vol_window,
+        exp4_df=exp4["df"],
         output_md_path=OUTPUT_DIR / "rotation_report.md",
         is_demo=req.demo,
     )
 
     dates = rot_res["aligned_dates"]
     m = rot_res["metrics"]
+    series_payload: dict[str, Any] = {
+        "dates": dates.strftime("%Y-%m-%d").tolist(),
+        "rotation_equity": [round(float(x), 2) for x in rot_res["equity"]],
+        "no_sl_equity": [round(float(x), 2) for x in exp1["no_sl_equity"]],
+        "scheme_a_equity": [round(float(x), 2) for x in exp1["scheme_a_equity"]],
+        "scheme_b_equity": [round(float(x), 2) for x in exp1["scheme_b_equity"]],
+        "equal_weight_equity": [round(float(x), 2) for x in rot_res["equal_weight_equity"]],
+        "asset_equities": {
+            sym: [round(float(x), 2) for x in eq]
+            for sym, eq in rot_res["single_equities"].items()
+        },
+        "holdings": rot_res["holdings"].tolist(),
+        "exp4_dates": exp4["dates"].strftime("%Y-%m-%d").tolist(),
+        "exp4_ew_equity": [round(float(x), 2) for x in exp4["ew_equity"]],
+        "exp4_eq_cash_equity": [round(float(x), 2) for x in exp4["eq_cash_equity"]],
+        "exp4_eq_haven_equity": [round(float(x), 2) for x in exp4["eq_haven_equity"]],
+        "exp4_iv_cash_equity": [round(float(x), 2) for x in exp4["iv_cash_equity"]],
+        "exp4_iv_haven_equity": [round(float(x), 2) for x in exp4["iv_haven_equity"]],
+    }
+    for opt_key in ("top2_no_sl_equity", "top2_scheme_a_equity", "top2_scheme_b_equity"):
+        if exp1.get(opt_key) is not None:
+            series_payload[opt_key] = [round(float(x), 2) for x in exp1[opt_key]]
+
     return {
         "meta": {
             "symbols": clean_symbols,
+            "top_k": req.top_k,
+            "safe_haven_symbol": eff_safe,
+            "weighting_method": req.weighting_method,
+            "vol_window": req.vol_window,
             "is_demo": req.demo,
             "rows": len(dates),
             "start_date": dates.min().strftime("%Y-%m-%d"),
@@ -663,22 +746,11 @@ def run_rotation_analysis(req: RotationRequest) -> dict[str, Any]:
             "trades": int(m["# Trades"]),
             "stop_loss_count": int(m["止损触发次数"]),
             "cash_ratio_pct": _clean_value(m["空仓占比 [%]"]),
+            "defensive_ratio_pct": _clean_value(m["防守/避险占比 [%]"]),
             "total_commission": _clean_value(m["累计手续费 [$]"]),
             "equity_final": _clean_value(m["Equity Final [$]"]),
         },
-        "series": {
-            "dates": dates.strftime("%Y-%m-%d").tolist(),
-            "rotation_equity": [round(float(x), 2) for x in rot_res["equity"]],
-            "no_sl_equity": [round(float(x), 2) for x in exp1["no_sl_equity"]],
-            "scheme_a_equity": [round(float(x), 2) for x in exp1["scheme_a_equity"]],
-            "scheme_b_equity": [round(float(x), 2) for x in exp1["scheme_b_equity"]],
-            "equal_weight_equity": [round(float(x), 2) for x in rot_res["equal_weight_equity"]],
-            "asset_equities": {
-                sym: [round(float(x), 2) for x in eq]
-                for sym, eq in rot_res["single_equities"].items()
-            },
-            "holdings": rot_res["holdings"].tolist(),
-        },
+        "series": series_payload,
         "holding_segments": rot_res["holding_segments"],
         "trades": rot_res["trades"],
         "experiment_1": {
@@ -701,6 +773,13 @@ def run_rotation_analysis(req: RotationRequest) -> dict[str, Any]:
             "summary_rows": _df_to_records(exp3.summary_df),
             "grid_top_rows": _df_to_records(exp3.grid_results_df.head(10)),
             "interpretations": _interpret_rotation_exp3(exp3),
+        },
+        "experiment_4": {
+            "safe_haven_symbol": exp4["safe_haven_symbol"],
+            "oos_start": exp4["oos_start"],
+            "oos_end": exp4["oos_end"],
+            "rows": _df_to_records(exp4["df"]),
+            "interpretations": _interpret_rotation_exp4(exp4["df"]),
         },
         "artifacts": {
             "report_url": f"/outputs/{md_path.name}",

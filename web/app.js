@@ -14,7 +14,16 @@ const ASSET_COLORS = {
   "511010": "#2dd4bf",
   CASH: "#64748b",
 };
-const FALLBACK_PALETTE = ["#fb7185", "#a3e635", "#22d3ee", "#f472b6"];
+const FALLBACK_PALETTE = [
+  "#38bdf8",
+  "#34d399",
+  "#f472b6",
+  "#fb7185",
+  "#a3e635",
+  "#22d3ee",
+  "#a78bfa",
+  "#f97316",
+];
 
 function getSymbolColor(sym, idx = 0) {
   if (ASSET_COLORS[sym]) return ASSET_COLORS[sym];
@@ -938,6 +947,7 @@ function initUI() {
     "rot_rebalance_days",
     "rot_switch_buffer",
     "rot_stop_loss_pct",
+    "rot_vol_window",
   ].forEach((id) => {
     $(id).addEventListener("input", syncRotationSliderLabels);
   });
@@ -948,6 +958,12 @@ function initUI() {
       syncDemoNotice($("rot_demo").checked);
     }
   });
+
+  document.querySelectorAll(".rot-sym-cb").forEach((cb) => {
+    cb.addEventListener("change", syncRotationTopKOptions);
+  });
+  $("rot_extra_symbols").addEventListener("input", syncRotationTopKOptions);
+  syncRotationTopKOptions();
 
   $("run-rotation-btn").addEventListener("click", runRotationAnalysis);
   $("run-full-btn").addEventListener("click", () => runAnalysis(true));
@@ -965,6 +981,7 @@ function syncRotationSliderLabels() {
   $("rot-buf-val").textContent = `${Number($("rot_switch_buffer").value).toFixed(1)}%`;
   const sl = Number($("rot_stop_loss_pct").value);
   $("rot-sl-val").textContent = sl === 0 ? "关闭 (0%)" : `${sl}%`;
+  $("rot-vw-val").textContent = `${$("rot_vol_window").value} 日`;
 }
 
 function switchAppMode(mode) {
@@ -1025,6 +1042,26 @@ function collectRotationSymbols() {
   return symbols;
 }
 
+function syncRotationTopKOptions() {
+  const sel = $("rot_top_k");
+  if (!sel) return;
+  const maxK = Math.max(1, collectRotationSymbols().length);
+  const prev = Number(sel.value) || 1;
+  const targetVal = Math.min(prev, maxK);
+  const opts = [];
+  for (let k = 1; k <= maxK; k += 1) {
+    const label =
+      k === 1
+        ? "Top-1（集中押注最强 1 只）"
+        : k === 2
+        ? "Top-2（分散持有前 2 名）"
+        : `Top-${k}（同时持有前 ${k} 名）`;
+    opts.push(`<option value="${k}">${label}</option>`);
+  }
+  sel.innerHTML = opts.join("");
+  sel.value = String(targetVal);
+}
+
 function renderHoldingTimeline(segments, totalRows, startDate, endDate, symbols) {
   const box = $("rot-timeline-box");
   const legendEl = $("rot-timeline-legend");
@@ -1037,13 +1074,31 @@ function renderHoldingTimeline(segments, totalRows, startDate, endDate, symbols)
     return;
   }
 
-  const usedSymbols = [...symbols, "CASH"];
-  const colorMap = {};
-  usedSymbols.forEach((sym, i) => {
-    colorMap[sym] = getSymbolColor(sym, i);
+  const dayTotals = {};
+  segments.forEach((seg) => {
+    dayTotals[seg.symbol] = (dayTotals[seg.symbol] || 0) + seg.days;
   });
 
-  legendEl.innerHTML = usedSymbols
+  const sortedStates = Object.keys(dayTotals).sort((a, b) => {
+    if (a === "CASH") return 1;
+    if (b === "CASH") return -1;
+    return dayTotals[b] - dayTotals[a];
+  });
+  const usedStates = sortedStates.length ? sortedStates : [...symbols, "CASH"];
+
+  const colorMap = {};
+  let fallbackIdx = 0;
+  usedStates.forEach((label) => {
+    if (ASSET_COLORS[label]) {
+      colorMap[label] = ASSET_COLORS[label];
+    } else {
+      colorMap[label] = getSymbolColor(label, fallbackIdx);
+      fallbackIdx += 1;
+    }
+  });
+
+  const legendStates = usedStates.slice(0, 8);
+  legendEl.innerHTML = legendStates
     .map(
       (sym) =>
         `<span><i class="dot" style="background:${colorMap[sym]};"></i>${escapeHtml(sym === "CASH" ? "CASH (空仓避险)" : sym)}</span>`
@@ -1067,10 +1122,6 @@ function renderHoldingTimeline(segments, totalRows, startDate, endDate, symbols)
     </div>
   `;
 
-  const dayTotals = {};
-  segments.forEach((seg) => {
-    dayTotals[seg.symbol] = (dayTotals[seg.symbol] || 0) + seg.days;
-  });
   summaryEl.innerHTML = Object.entries(dayTotals)
     .sort((a, b) => b[1] - a[1])
     .map(([sym, days]) => {
@@ -1102,12 +1153,15 @@ function renderHoldingTimeline(segments, totalRows, startDate, endDate, symbols)
 
 function renderRotationAll(payload) {
   state.lastRotationPayload = payload;
-  const { meta, metrics, series, holding_segments, trades, experiment_1, experiment_2, experiment_3, artifacts } = payload;
+  const { meta, metrics, series, holding_segments, trades, experiment_1, experiment_2, experiment_3, experiment_4, artifacts } = payload;
 
   syncDemoNotice(meta.is_demo);
   const pill = $("status-pill");
   const modeTag = meta.is_demo ? "离线合成演示" : "本地缓存/实盘";
-  pill.textContent = `动量轮动 [${meta.symbols.join("/")}] · ${modeTag} · ${meta.start_date} ~ ${meta.end_date} (${meta.rows} 日)`;
+  const topKTag = `Top-${meta.top_k || 1}`;
+  const weightTag = meta.weighting_method === "inv_vol" ? "波动倒数" : "等权";
+  const havenTag = meta.safe_haven_symbol ? `避险${meta.safe_haven_symbol}` : "现金避险";
+  pill.textContent = `动量轮动 ${topKTag}·${weightTag}·${havenTag} [${meta.symbols.join("/")}] · ${modeTag} · ${meta.start_date} ~ ${meta.end_date} (${meta.rows} 日)`;
   pill.className = "pill pill-ok";
 
   setMetricCard("rot-kpi-return", metrics.return_pct, "%", true);
@@ -1115,7 +1169,10 @@ function renderRotationAll(payload) {
   setMetricCard("rot-kpi-dd", metrics.max_drawdown_pct, "%", true);
   setMetricCard("rot-kpi-sharpe", metrics.sharpe_ratio, "", false);
   $("rot-kpi-trades").textContent = String(metrics.trades);
-  $("rot-kpi-sl").textContent = `${metrics.stop_loss_count} 次 / ${formatNum(metrics.cash_ratio_pct, "%", 1)}`;
+  const defRatio = metrics.defensive_ratio_pct !== undefined && metrics.defensive_ratio_pct !== null
+    ? metrics.defensive_ratio_pct
+    : metrics.cash_ratio_pct;
+  $("rot-kpi-sl").textContent = `${metrics.stop_loss_count} 次 / ${formatNum(defRatio, "%", 1)}`;
 
   const assetLines = meta.symbols.map((sym, idx) => ({
     symbol: sym,
@@ -1157,33 +1214,67 @@ function renderRotationAll(payload) {
 
   renderHoldingTimeline(holding_segments, meta.rows, meta.start_date, meta.end_date, meta.symbols);
 
-  // 实验 1：无硬止损 vs 方案 A vs 方案 B vs 等权
+  // 实验 1：Top-1 vs Top-2 (无硬止损 / 方案 A / 方案 B) vs 等权持有
   if (experiment_1) {
+    const shortExp1Label = (name, idx) => {
+      if (!name) return `方案 ${idx + 1}`;
+      if (name.includes("等权")) return "等权 1/N";
+      const prefix = name.startsWith("Top-1") ? "T1" : name.startsWith("Top-2") ? "T2" : "";
+      if (name.includes("无硬止损")) return prefix ? `${prefix} 无止损` : "无止损";
+      if (name.includes("方案 A")) return prefix ? `${prefix} 方案A` : "方案A";
+      if (name.includes("方案 B")) return prefix ? `${prefix} 方案B` : "方案B";
+      return name;
+    };
+    const barColors = ["#a78bfa", "#10b981", "#38bdf8", "#c084fc", "#fb7185", "#22d3ee", "#f59e0b"];
     renderComparisonBars(
       "rot-exp1-bars",
       experiment_1.rows.map((r, idx) => ({
-        label: idx === 0 ? "无硬止损" : idx === 1 ? "方案A(冷静)" : idx === 2 ? "方案B(替补)" : "等权1/N",
+        label: shortExp1Label(r["方案"], idx),
         value: r["Return [%]"],
-        color: idx === 1 ? "#10b981" : idx === 2 ? "#38bdf8" : idx === 0 ? "#a78bfa" : "#f59e0b",
+        color: r["方案"] && r["方案"].includes("等权") ? "#f59e0b" : barColors[idx % barColors.length],
       }))
     );
     renderTable("rot-exp1-table", experiment_1.rows);
     renderNotes("rot-exp1-notes", experiment_1.interpretations);
+
+    const exp1LineItems = [
+      { key: "scheme_b_equity", label: "Top-1 方案B（替补）", color: "#38bdf8", width: 2.1 },
+      { key: "scheme_a_equity", label: "Top-1 方案A（冷静）", color: "#10b981", width: 2.1 },
+      { key: "no_sl_equity", label: "Top-1 无止损", color: "#a78bfa", width: 1.5 },
+    ];
+    if (series.top2_scheme_b_equity && series.top2_scheme_a_equity) {
+      exp1LineItems.push(
+        { key: "top2_scheme_b_equity", label: "Top-2 方案B（替补）", color: "#22d3ee", width: 2.2 },
+        { key: "top2_scheme_a_equity", label: "Top-2 方案A（冷静）", color: "#fb7185", width: 2.2 },
+        { key: "top2_no_sl_equity", label: "Top-2 无止损", color: "#c084fc", width: 1.5 }
+      );
+    }
+    exp1LineItems.push({ key: "equal_weight_equity", label: "等权持有 (1/N)", color: "#f59e0b", width: 1.7 });
+
+    const activeExp1Lines = exp1LineItems.filter((item) => Array.isArray(series[item.key]) && series[item.key].length);
+    const legendEl = $("rot-exp1-lines-legend");
+    if (legendEl) {
+      legendEl.innerHTML = activeExp1Lines
+        .map((item) => `<span><i class="dot" style="background:${item.color};"></i>${escapeHtml(item.label)}</span>`)
+        .join("");
+    }
+
     renderLineChart("rot-exp1-lines", {
       dates: series.dates,
-      lines: [
-        { values: series.scheme_b_equity, color: "#38bdf8", width: 2.2 },
-        { values: series.scheme_a_equity, color: "#10b981", width: 2.2 },
-        { values: series.no_sl_equity, color: "#a78bfa", width: 1.6 },
-        { values: series.equal_weight_equity, color: "#f59e0b", width: 1.5 },
-      ],
-      formatTooltip: (i) => `
-        <div><strong>${series.dates[i]}</strong></div>
-        <div style="color:#38bdf8;">方案 B (立刻替补): ${formatNum(series.scheme_b_equity[i], "", 0)}</div>
-        <div style="color:#10b981;">方案 A (原地冷静): ${formatNum(series.scheme_a_equity[i], "", 0)}</div>
-        <div style="color:#a78bfa;">纯轮动 (无止损): ${formatNum(series.no_sl_equity[i], "", 0)}</div>
-        <div style="color:#f59e0b;">等权持有 (1/N): ${formatNum(series.equal_weight_equity[i], "", 0)}</div>
-      `,
+      lines: activeExp1Lines.map((item) => ({
+        values: series[item.key],
+        color: item.color,
+        width: item.width,
+      })),
+      formatTooltip: (i) => {
+        const rows = activeExp1Lines
+          .map(
+            (item) =>
+              `<div style="color:${item.color};">${escapeHtml(item.label)}: ${formatNum(series[item.key][i], "", 0)}</div>`
+          )
+          .join("");
+        return `<div><strong>${series.dates[i]}</strong></div>${rows}`;
+      },
     });
   }
 
@@ -1216,6 +1307,47 @@ function renderRotationAll(payload) {
     renderTable("rot-exp3-table", experiment_3.summary_rows);
     renderNotes("rot-exp3-notes", experiment_3.interpretations);
     renderTable("rot-exp3-grid-table", experiment_3.grid_top_rows);
+  }
+
+  // 实验 4：防守与加权消融对比
+  if (experiment_4) {
+    $("rot-exp4-badge").textContent = `OOS 区间: ${experiment_4.oos_start} ~ ${experiment_4.oos_end}`;
+    renderTable("rot-exp4-table", experiment_4.rows);
+    renderNotes("rot-exp4-notes", experiment_4.interpretations);
+
+    const havenSym = experiment_4.safe_haven_symbol || "511010";
+    const exp4LineItems = [
+      { key: "exp4_iv_haven_equity", label: `波动率倒数 + ${havenSym} 国债`, color: "#38bdf8", width: 2.5 },
+      { key: "exp4_eq_haven_equity", label: `等权 + ${havenSym} 国债`, color: "#10b981", width: 2.0 },
+      { key: "exp4_iv_cash_equity", label: "波动率倒数 + 现金", color: "#c084fc", width: 1.8 },
+      { key: "exp4_eq_cash_equity", label: "等权 + 现金（基线）", color: "#fb7185", width: 1.6 },
+      { key: "exp4_ew_equity", label: "等权持有 (1/N)", color: "#f59e0b", width: 1.6 },
+    ].filter((item) => Array.isArray(series[item.key]) && series[item.key].length);
+
+    const exp4Dates = series.exp4_dates || series.dates;
+    const exp4Legend = $("rot-exp4-lines-legend");
+    if (exp4Legend) {
+      exp4Legend.innerHTML = exp4LineItems
+        .map((item) => `<span><i class="dot" style="background:${item.color};"></i>${escapeHtml(item.label)}</span>`)
+        .join("");
+    }
+    renderLineChart("rot-exp4-lines", {
+      dates: exp4Dates,
+      lines: exp4LineItems.map((item) => ({
+        values: series[item.key],
+        color: item.color,
+        width: item.width,
+      })),
+      formatTooltip: (i) => {
+        const rows = exp4LineItems
+          .map(
+            (item) =>
+              `<div style="color:${item.color};">${escapeHtml(item.label)}: ${formatNum(series[item.key][i], "", 0)}</div>`
+          )
+          .join("");
+        return `<div><strong>${exp4Dates[i]}</strong></div>${rows}`;
+      },
+    });
   }
 
   // 换仓流水与报告
@@ -1266,12 +1398,16 @@ async function runRotationAnalysis() {
     demo: $("rot_demo").checked,
     cash: cashNum,
     commission: Number($("rot_commission").value),
+    top_k: Number($("rot_top_k").value) || 1,
     lookback: Number($("rot_lookback").value),
     rebalance_days: Number($("rot_rebalance_days").value),
     use_cash_filter: $("rot_use_cash_filter").checked,
     switch_buffer: Number($("rot_switch_buffer").value) / 100.0,
     stop_loss: slPct === 0 ? null : slPct / 100.0,
     stop_loss_action: $("rot_stop_loss_action").value,
+    safe_haven_symbol: $("rot_safe_haven").value || null,
+    weighting_method: $("rot_weighting_method").value,
+    vol_window: Number($("rot_vol_window").value) || 20,
   };
 
   $("rot-loading-bar").classList.remove("hidden");

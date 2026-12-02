@@ -28,11 +28,13 @@ from src.report import (
 )
 from src.rotation import (
     DEFAULT_ROTATION_SYMBOLS,
+    DEFAULT_SAFE_HAVEN_SYMBOL,
     load_rotation_universe,
     run_rotation_backtest,
     run_rotation_experiment_1,
     run_rotation_experiment_2,
     run_rotation_experiment_3_oos,
+    run_rotation_experiment_4_defense,
 )
 
 
@@ -91,10 +93,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--stop-loss", type=float, default=DEFAULT_STOP_LOSS, help=f"硬止损比例，0 表示关闭（默认: {DEFAULT_STOP_LOSS}）")
 
     # 轮动专用参数
+    parser.add_argument("--top-k", type=int, default=1, help="轮动同时持仓标的槽位数（默认: 1，可选 1~标的池数量）")
     parser.add_argument("--lookback", type=int, default=20, help="轮动动量回看窗口（默认: 20）")
     parser.add_argument("--rebalance-days", type=int, default=20, help="轮动调仓周期（默认: 20）")
     parser.add_argument("--no-cash-filter", action="store_true", help="关闭绝对动量现金避险过滤")
     parser.add_argument("--switch-buffer", type=float, default=0.0, help="轮动换仓防抖阈值（默认: 0.0）")
+    parser.add_argument(
+        "--safe-haven",
+        default=None,
+        help="防守型避险资产代码（例如 511010，默认 None 即纯现金 CASH）",
+    )
+    parser.add_argument(
+        "--weighting",
+        choices=["equal", "inv_vol"],
+        default="equal",
+        help="多标的配权方式: equal (等权) 或 inv_vol (波动率倒数加权)（默认: equal）",
+    )
+    parser.add_argument("--vol-window", type=int, default=20, help="波动率计算窗口（默认: 20）")
     parser.add_argument(
         "--stop-loss-action",
         choices=["hold_cash", "substitute_next"],
@@ -127,6 +142,7 @@ def _run_rotation_cli(args: argparse.Namespace) -> int:
         refresh=args.refresh,
         data_dir=args.data_dir,
         demo=args.demo,
+        safe_haven_symbol=args.safe_haven,
     )
     use_cash_filter = not args.no_cash_filter
 
@@ -141,6 +157,10 @@ def _run_rotation_cli(args: argparse.Namespace) -> int:
         stop_loss_action=args.stop_loss_action,
         commission=args.commission,
         cash=args.cash,
+        top_k=args.top_k,
+        safe_haven_symbol=args.safe_haven,
+        weighting_method=args.weighting,
+        vol_window=args.vol_window,
     )
     exp1 = run_rotation_experiment_1(
         price_map=price_map,
@@ -152,6 +172,9 @@ def _run_rotation_cli(args: argparse.Namespace) -> int:
         stop_loss=stop_loss,
         commission=args.commission,
         cash=args.cash,
+        safe_haven_symbol=args.safe_haven,
+        weighting_method=args.weighting,
+        vol_window=args.vol_window,
     )
     exp2_df = run_rotation_experiment_2(
         price_map=price_map,
@@ -162,6 +185,10 @@ def _run_rotation_cli(args: argparse.Namespace) -> int:
         stop_loss_action=args.stop_loss_action,
         commission=args.commission,
         cash=args.cash,
+        top_k=args.top_k,
+        safe_haven_symbol=args.safe_haven,
+        weighting_method=args.weighting,
+        vol_window=args.vol_window,
     )
     exp3 = run_rotation_experiment_3_oos(
         price_map=price_map,
@@ -172,6 +199,27 @@ def _run_rotation_cli(args: argparse.Namespace) -> int:
         stop_loss_action=args.stop_loss_action,
         commission=args.commission,
         cash=args.cash,
+        top_k=args.top_k,
+        safe_haven_symbol=args.safe_haven,
+        weighting_method=args.weighting,
+        vol_window=args.vol_window,
+    )
+    exp4 = run_rotation_experiment_4_defense(
+        price_map=price_map,
+        symbols=symbols,
+        safe_haven_symbol=args.safe_haven or DEFAULT_SAFE_HAVEN_SYMBOL,
+        lookback=args.lookback,
+        rebalance_days=args.rebalance_days,
+        vol_window=args.vol_window,
+        top_k=2,
+        use_cash_filter=use_cash_filter,
+        switch_buffer=args.switch_buffer,
+        stop_loss=stop_loss,
+        stop_loss_action=args.stop_loss_action,
+        commission=args.commission,
+        cash=args.cash,
+        data_dir=args.data_dir,
+        demo=args.demo,
     )
 
     output_dir = Path(args.output_dir)
@@ -189,6 +237,11 @@ def _run_rotation_cli(args: argparse.Namespace) -> int:
         switch_buffer=args.switch_buffer,
         stop_loss=stop_loss,
         stop_loss_action=args.stop_loss_action,
+        top_k=args.top_k,
+        safe_haven_symbol=args.safe_haven,
+        weighting_method=args.weighting,
+        vol_window=args.vol_window,
+        exp4_df=exp4["df"],
         output_md_path=output_dir / "rotation_report.md",
         is_demo=args.demo,
     )
@@ -196,7 +249,7 @@ def _run_rotation_cli(args: argparse.Namespace) -> int:
     dates = rot_res["aligned_dates"]
     m = rot_res["metrics"]
     print(
-        f"[轮动数据] 标的池={','.join(symbols)} | 对齐共同交易日={len(dates)} "
+        f"[轮动数据] 标的池={','.join(symbols)} | Top-{args.top_k} | 配权={args.weighting} | 避险={args.safe_haven or 'CASH'} | 对齐共同交易日={len(dates)} "
         f"({dates.min():%Y-%m-%d} ~ {dates.max():%Y-%m-%d})"
     )
     for sym, info in meta_map.items():
@@ -204,14 +257,14 @@ def _run_rotation_cli(args: argparse.Namespace) -> int:
     print(
         f"[当前轮动] Return={m['Return [%]']:.2f}% | EW(1/N)={m['Buy & Hold (1/N) [%]']:.2f}% | "
         f"MaxDD={m['Max. Drawdown [%]']:.2f}% | Sharpe={m['Sharpe Ratio']:.2f} | "
-        f"Trades={m['# Trades']} | StopLoss={m['止损触发次数']} | Cash={m['空仓占比 [%]']:.1f}%"
+        f"Trades={m['# Trades']} | StopLoss={m['止损触发次数']} | Def={m['防守/避险占比 [%]']:.1f}%"
     )
-    print("[实验 1] 无止损 vs 方案 A vs 方案 B vs 等权持有:")
+    print("[实验 1] Top-1 vs Top-2 (无止损 / 方案 A / 方案 B) vs 等权持有:")
     for _, row in exp1["df"].iterrows():
         print(
             f"  - {row['方案']}: Return={row['Return [%]']:.2f}%, "
             f"MaxDD={row['Max. Drawdown [%]']:.2f}%, Sharpe={row['Sharpe Ratio']:.2f}, "
-            f"Trades={int(row['# Trades'])}, StopLoss={int(row['止损触发次数'])}, Cash={row['空仓占比 [%]']:.1f}%"
+            f"Trades={int(row['# Trades'])}, StopLoss={int(row['止损触发次数'])}, Def={row['空仓占比 [%]']:.1f}%"
         )
     print(f"[实验 2] 调仓周期与防抖测试完成（{len(exp2_df)} 组）")
     print(
@@ -219,6 +272,14 @@ def _run_rotation_cli(args: argparse.Namespace) -> int:
         f"IS={exp3.in_sample_best_return:.2f}% -> OOS={exp3.oos_best_return:.2f}% "
         f"(OOS 默认20/20={exp3.oos_default_return:.2f}%, EW={exp3.oos_ew_return:.2f}%)"
     )
+    print(f"[实验 4] 防守与波动率加权消融对比 (rb={args.rebalance_days}, stop_loss={stop_loss}):")
+    for _, row in exp4["df"].iterrows():
+        print(
+            f"  - {row['方案']}: Return={row['Return [%]']:.2f}%, "
+            f"MaxDD={row['Max. Drawdown [%]']:.2f}%, Sharpe={row['Sharpe Ratio']:.2f}, "
+            f"Trades={int(row['# Trades'])}, Def={row['防守/避险占比 [%]']:.1f}%, "
+            f"OOS={row['OOS 收益 (后40%) [%]']:.2f}% (DD={row['OOS 回撤 [%]']:.2f}%)"
+        )
     print(f"[输出] 轮动 Markdown 报告: {md_path}")
     return 0
 

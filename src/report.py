@@ -252,19 +252,34 @@ def generate_markdown_report(
 
 
 def _interpret_rotation_exp1(exp1_df: pd.DataFrame) -> list[str]:
-    """生成轮动实验 1（止损与替补机制对比）自动解读。"""
+    """生成轮动实验 1（Top-1 vs Top-2 与止损机制对比）自动解读。"""
     if exp1_df.empty or len(exp1_df) < 4:
         return []
+    if len(exp1_df) >= 7:
+        t1_no_sl = exp1_df.iloc[0]
+        t1_a = exp1_df.iloc[1]
+        t1_b = exp1_df.iloc[2]
+        t2_no_sl = exp1_df.iloc[3]
+        t2_a = exp1_df.iloc[4]
+        t2_b = exp1_df.iloc[5]
+        ew = exp1_df.iloc[6]
+        t1_best = max([t1_no_sl, t1_a, t1_b], key=lambda r: r["Return [%]"])
+        t2_best = max([t2_no_sl, t2_a, t2_b], key=lambda r: r["Return [%]"])
+        return [
+            f"- **集中 vs 分散（Top-1 vs Top-2）**：`Top-1` 无止损收益 `{t1_no_sl['Return [%]']:.2f}%`（回撤 `{t1_no_sl['Max. Drawdown [%]']:.2f}%`）；`Top-2` 无止损收益 `{t2_no_sl['Return [%]']:.2f}%`（回撤 `{t2_no_sl['Max. Drawdown [%]']:.2f}%`）；同期 `1/N` 等权持有收益 `{ew['Return [%]']:.2f}%`（回撤 `{ew['Max. Drawdown [%]']:.2f}%`）。",
+            f"- **Top-1 止损方案对比**：方案 A 收益 `{t1_a['Return [%]']:.2f}%`（回撤 `{t1_a['Max. Drawdown [%]']:.2f}%`，空仓 `{t1_a['空仓占比 [%]']:.1f}%`，止损 `{int(t1_a['止损触发次数'])}` 次）vs 方案 B 收益 `{t1_b['Return [%]']:.2f}%`（回撤 `{t1_b['Max. Drawdown [%]']:.2f}%`，空仓 `{t1_b['空仓占比 [%]']:.1f}%`，止损 `{int(t1_b['止损触发次数'])}` 次）。",
+            f"- **Top-2 止损方案对比**：方案 A 收益 `{t2_a['Return [%]']:.2f}%`（回撤 `{t2_a['Max. Drawdown [%]']:.2f}%`，空仓 `{t2_a['空仓占比 [%]']:.1f}%`，止损 `{int(t2_a['止损触发次数'])}` 次）vs 方案 B 收益 `{t2_b['Return [%]']:.2f}%`（回撤 `{t2_b['Max. Drawdown [%]']:.2f}%`，空仓 `{t2_b['空仓占比 [%]']:.1f}%`，止损 `{int(t2_b['止损触发次数'])}` 次）。最优方案对比：`Top-1` 最优 `{t1_best['方案']}`（`{t1_best['Return [%]']:.2f}%`）vs `Top-2` 最优 `{t2_best['方案']}`（`{t2_best['Return [%]']:.2f}%`）。",
+        ]
+
     no_sl = exp1_df.iloc[0]
     sch_a = exp1_df.iloc[1]
     sch_b = exp1_df.iloc[2]
     ew = exp1_df.iloc[3]
 
-    notes = [
+    return [
         f"- **轮动 vs 等权基准**：无止损纯轮动收益为 `{no_sl['Return [%]']:.2f}%`（回撤 `{no_sl['Max. Drawdown [%]']:.2f}%`），同期等权持有基准收益为 `{ew['Return [%]']:.2f}%`（回撤 `{ew['Max. Drawdown [%]']:.2f}%`）。",
         f"- **方案 A（原地冷静）vs 方案 B（立刻替补）**：方案 A 收益 `{sch_a['Return [%]']:.2f}%`、最大回撤 `{sch_a['Max. Drawdown [%]']:.2f}%`、空仓占比 `{sch_a['空仓占比 [%]']:.1f}%`（触发止损 `{int(sch_a['止损触发次数'])}` 次）；方案 B 收益 `{sch_b['Return [%]']:.2f}%`、最大回撤 `{sch_b['Max. Drawdown [%]']:.2f}%`、空仓占比 `{sch_b['空仓占比 [%]']:.1f}%`（触发止损 `{int(sch_b['止损触发次数'])}` 次）。",
     ]
-    return notes
 
 
 def _interpret_rotation_exp2(exp2_df: pd.DataFrame) -> list[str]:
@@ -297,6 +312,22 @@ def _interpret_rotation_exp3(oos) -> list[str]:
     return notes
 
 
+def _interpret_rotation_exp4(exp4_df: pd.DataFrame) -> list[str]:
+    """生成轮动实验 4（国债避险与波动率倒数加权消融）自动解读。"""
+    if exp4_df.empty or len(exp4_df) < 5:
+        return []
+    ew = exp4_df.iloc[0]
+    eq_cash = exp4_df.iloc[1]
+    eq_haven = exp4_df.iloc[2]
+    iv_cash = exp4_df.iloc[3]
+    iv_haven = exp4_df.iloc[4]
+    return [
+        f"- **国债避险单独贡献**：相比纯现金基线 `{eq_cash['Return [%]']:.2f}%`（回撤 `{eq_cash['Max. Drawdown [%]']:.2f}%`，夏普 `{eq_cash['Sharpe Ratio']:.2f}`），切入国债避险后收益变为 `{eq_haven['Return [%]']:.2f}%`（回撤 `{eq_haven['Max. Drawdown [%]']:.2f}%`，夏普 `{eq_haven['Sharpe Ratio']:.2f}`），样本外收益 `{eq_haven['OOS 收益 (后40%) [%]']:.2f}%` vs 基线 `{eq_cash['OOS 收益 (后40%) [%]']:.2f}%`。",
+        f"- **波动率倒数加权单独贡献**：等权 -> 波动率倒数（现金避险）后收益 `{iv_cash['Return [%]']:.2f}%`、回撤 `{iv_cash['Max. Drawdown [%]']:.2f}%`、夏普 `{iv_cash['Sharpe Ratio']:.2f}`，样本外 `{iv_cash['OOS 收益 (后40%) [%]']:.2f}%`。",
+        f"- **完整防守组合（国债避险 + 波动率倒数）**：全样本收益 `{iv_haven['Return [%]']:.2f}%`（回撤 `{iv_haven['Max. Drawdown [%]']:.2f}%`，夏普 `{iv_haven['Sharpe Ratio']:.2f}`），样本外收益 `{iv_haven['OOS 收益 (后40%) [%]']:.2f}%`（回撤 `{iv_haven['OOS 回撤 [%]']:.2f}%`），对比 `1/N` 等权基准（全样本 `{ew['Return [%]']:.2f}%` / 样本外 `{ew['OOS 收益 (后40%) [%]']:.2f}%`）。",
+    ]
+
+
 def generate_rotation_markdown_report(
     symbols: list[str],
     rotation_res: dict,
@@ -311,6 +342,11 @@ def generate_rotation_markdown_report(
     switch_buffer: float,
     stop_loss: float | None,
     stop_loss_action: str,
+    top_k: int = 1,
+    safe_haven_symbol: str | None = None,
+    weighting_method: str = "equal",
+    vol_window: int = 20,
+    exp4_df: pd.DataFrame | None = None,
     output_md_path: str | Path = "outputs/rotation_report.md",
     is_demo: bool = False,
 ) -> Path:
@@ -322,11 +358,15 @@ def generate_rotation_markdown_report(
     m = rotation_res["metrics"]
     sl_txt = "关闭" if stop_loss is None or stop_loss == 0 else f"{stop_loss * 100:.0f}%"
     action_txt = "方案 A（原地冷静持现金）" if stop_loss_action == "hold_cash" else "方案 B（次日立刻替补）"
+    haven_txt = safe_haven_symbol if safe_haven_symbol else "CASH"
+    weight_txt = "波动率倒数(inv_vol)" if weighting_method == "inv_vol" else "等权(equal)"
 
     summary_table = pd.DataFrame(
         [
             {
                 "标的池": ", ".join(symbols),
+                "持仓槽位": f"Top-{top_k}",
+                "配权/避险": f"{weight_txt} / {haven_txt}",
                 "对齐区间": f"{dates.min():%Y-%m-%d} ~ {dates.max():%Y-%m-%d}",
                 "共同交易日": len(dates),
                 "Return [%]": m["Return [%]"],
@@ -335,7 +375,7 @@ def generate_rotation_markdown_report(
                 "Sharpe Ratio": m["Sharpe Ratio"],
                 "# Trades": m["# Trades"],
                 "止损触发次数": m["止损触发次数"],
-                "空仓占比 [%]": m["空仓占比 [%]"],
+                "防守/避险占比 [%]": m.get("防守/避险占比 [%]", m["空仓占比 [%]"]),
             }
         ]
     )
@@ -345,14 +385,14 @@ def generate_rotation_markdown_report(
         "",
         f"- **标的池**: `{', '.join(symbols)}`（{'离线演示数据' if is_demo else '实盘/本地缓存行情'}）",
         f"- **对齐区间**: `{dates.min():%Y-%m-%d}` ~ `{dates.max():%Y-%m-%d}`（共 `{len(dates)}` 个共同交易日）",
-        f"- **参数配置**: `lookback={lookback}` | `rebalance_days={rebalance_days}` | `绝对动量避险={'开启' if use_cash_filter else '关闭'}` | `防抖={switch_buffer * 100:.1f}%` | `硬止损={sl_txt}` | `止损策略={action_txt}`",
+        f"- **参数配置**: `top_k=Top-{top_k}` | `lookback={lookback}` | `rebalance_days={rebalance_days}` | `配权={weight_txt}(vol={vol_window})` | `避险={haven_txt}` | `绝对动量过滤={'开启' if use_cash_filter else '关闭'}` | `防抖={switch_buffer * 100:.1f}%` | `硬止损={sl_txt}` | `止损策略={action_txt}`",
         f"- **资金与成本**: 初始资金 `{cash:,.0f}` | 单边手续费 `{commission * 100:.2f}%` | 严格 T 日收盘决策、T+1 日开盘成交",
         "",
         "## 1. 当前轮动策略绩效总览",
         "",
         df_to_markdown(summary_table),
         "",
-        "## 2. 实验 1：无硬止损 vs 方案 A（原地冷静）vs 方案 B（立刻替补）vs 等权持有",
+        "## 2. 实验 1：Top-1 vs Top-2（无止损 / 方案 A / 方案 B）vs 等权持有",
         "",
         df_to_markdown(exp1_df),
         "",
@@ -378,6 +418,19 @@ def generate_rotation_markdown_report(
         *_interpret_rotation_exp3(exp3),
         "",
     ]
+
+    if exp4_df is not None and not exp4_df.empty:
+        sections.extend(
+            [
+                "## 5. 实验 4：国债 ETF 避险与波动率倒数加权消融对比",
+                "",
+                df_to_markdown(exp4_df),
+                "",
+                "**自动解读：**",
+                *_interpret_rotation_exp4(exp4_df),
+                "",
+            ]
+        )
 
     path.write_text("\n".join(sections), encoding="utf-8")
     return path

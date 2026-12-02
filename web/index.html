@@ -385,6 +385,15 @@
       <section class="panel">
         <h2 class="panel-title">2. 双重动量与内层止损</h2>
 
+        <label class="field">
+          <span>持仓分散槽位 (top_k)</span>
+          <select id="rot_top_k">
+            <option value="1" selected>Top-1（集中押注最强 1 只）</option>
+            <option value="2">Top-2（分散持有前 2 名）</option>
+            <option value="3">Top-3（同时持有前 3 名）</option>
+          </select>
+        </label>
+
         <label class="slider-field">
           <div class="slider-head">
             <span>动量回看窗口 (lookback)</span>
@@ -425,16 +434,40 @@
           </select>
         </label>
 
+        <label class="field">
+          <span>避险资产 (safe_haven_symbol)</span>
+          <select id="rot_safe_haven">
+            <option value="" selected>CASH（纯现金 0% 收益）</option>
+            <option value="511010">511010（5年期国债 ETF）</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span>仓位配权方式 (weighting_method)</span>
+          <select id="rot_weighting_method">
+            <option value="equal" selected>等权分配 (equal)</option>
+            <option value="inv_vol">波动率倒数加权 (inv_vol)</option>
+          </select>
+        </label>
+
+        <label class="slider-field">
+          <div class="slider-head">
+            <span>波动率窗口 (vol_window)</span>
+            <strong id="rot-vw-val">20 日</strong>
+          </div>
+          <input id="rot_vol_window" type="range" min="10" max="60" step="5" value="20" />
+        </label>
+
         <label class="toggle-row">
           <input id="rot_use_cash_filter" type="checkbox" checked />
-          <span>开启绝对动量避险（得分 &le; 0 时转入 CASH）</span>
+          <span>开启绝对动量避险（得分 &le; 0 时切入避险）</span>
         </label>
 
         <div id="rot-form-error" class="alert alert-error hidden"></div>
 
         <div class="actions">
           <button id="run-rotation-btn" type="button" class="btn btn-primary">
-            运行多标的动量轮动与 3 组实验
+            运行多标的动量轮动与 4 组实验
           </button>
         </div>
       </section>
@@ -468,16 +501,17 @@
           <strong class="kpi-value" id="rot-kpi-trades">-</strong>
         </article>
         <article class="kpi-card">
-          <span class="kpi-label">止损次数 / 空仓占比 <em title="内层硬止损触发次数与持有CASH天数占比">?</em></span>
+          <span class="kpi-label">止损次数 / 避险占比 <em title="内层硬止损触发次数与持有CASH/国债避险占比">?</em></span>
           <strong class="kpi-value" id="rot-kpi-sl">-</strong>
         </article>
       </section>
 
       <nav class="tabs" id="rot-tabs" role="tablist">
         <button class="rot-tab tab active" data-rot-tab="overview">净值走势与持仓时间轴</button>
-        <button class="rot-tab tab" data-rot-tab="exp1">实验 1：止损与替补对比</button>
+        <button class="rot-tab tab" data-rot-tab="exp1">实验 1：Top-1 vs Top-2 与止损对比</button>
         <button class="rot-tab tab" data-rot-tab="exp2">实验 2：调仓周期与防抖</button>
         <button class="rot-tab tab" data-rot-tab="exp3">实验 3：样本内外闭卷考</button>
+        <button class="rot-tab tab" data-rot-tab="exp4">实验 4：防守与加权消融</button>
         <button class="rot-tab tab" data-rot-tab="trades">换仓流水与报告</button>
       </nav>
 
@@ -503,8 +537,8 @@
       <div id="rot-tab-exp1" class="rot-tab-panel tab-panel">
         <div class="card">
           <div class="card-head">
-            <h3>实验 1：无硬止损 vs 方案 A（原地冷静）vs 方案 B（立刻替补）vs 等权持有</h3>
-            <span class="badge-note">核心风控对比</span>
+            <h3>实验 1：Top-1 vs Top-2（无止损 / 方案 A / 方案 B）vs 等权持有</h3>
+            <span class="badge-note">集中 vs 分散对比</span>
           </div>
           <div id="rot-exp1-bars" class="bar-chart-box"></div>
           <div id="rot-exp1-table" class="table-wrap"></div>
@@ -513,13 +547,8 @@
         </div>
         <div class="card">
           <div class="card-head">
-            <h3>方案 A vs 方案 B vs 无止损净值路径对比</h3>
-            <div class="legend">
-              <span><i class="dot dot-equity"></i>方案 B（立刻替补）</span>
-              <span><i class="dot dot-buy"></i>方案 A（原地冷静）</span>
-              <span><i class="dot dot-slow"></i>纯轮动（无止损）</span>
-              <span><i class="dot dot-bh"></i>等权持有 (1/N)</span>
-            </div>
+            <h3>Top-1 vs Top-2 vs 无止损净值路径对比</h3>
+            <div id="rot-exp1-lines-legend" class="legend"></div>
           </div>
           <div class="chart-box" id="rot-exp1-lines"></div>
         </div>
@@ -550,6 +579,25 @@
           <ul id="rot-exp3-notes" class="notes-list"></ul>
           <h4>训练集网格寻优 Top 10 参数组合</h4>
           <div id="rot-exp3-grid-table" class="table-wrap"></div>
+        </div>
+      </div>
+
+      <div id="rot-tab-exp4" class="rot-tab-panel tab-panel">
+        <div class="card">
+          <div class="card-head">
+            <h3>实验 4：国债 ETF 避险与波动率倒数加权消融对比</h3>
+            <span id="rot-exp4-badge" class="badge-note">防守升级验证</span>
+          </div>
+          <div id="rot-exp4-table" class="table-wrap"></div>
+          <h4>自动解读</h4>
+          <ul id="rot-exp4-notes" class="notes-list"></ul>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h3>5 组消融组合净值路径对比</h3>
+            <div id="rot-exp4-lines-legend" class="legend"></div>
+          </div>
+          <div class="chart-box" id="rot-exp4-lines"></div>
         </div>
       </div>
 
